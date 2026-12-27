@@ -28,6 +28,7 @@ import (
 	"net/rpc"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -62,7 +63,13 @@ type KVServer struct {
 	   any other ordering structure, timers, goroutines. */
 	data  map[string]string
 	dedup map[ClerkId]lastRequest
-	log   *os.File // every write we have accepted, oldest first
+	log   *os.File // the file that entries are saved in
+
+	entries []Entry    // the log; entries[0] is a placeholder, real ones start at 1
+	commit  int        // entries up to here are on a majority and applied to data
+	next    []int      // leader only: the next entry to send to each server
+	match   []int      // leader only: the last entry each server is known to have
+	changed *sync.Cond // wakes everyone who waits for something above to change
 
 	// saved to disk before anyone hears about a change
 	term     int // the newest election round we know of
@@ -72,6 +79,12 @@ type KVServer struct {
 	leader     int       // who leads this term, or nobody if unknown
 	electionAt time.Time // start an election if nothing is heard by then
 	links      []link    // connections to the other servers
+}
+
+// Entry is one request in the log, and the term of the leader that added it.
+type Entry struct {
+	Term int
+	Args ClientArgs
 }
 
 type role int
@@ -98,12 +111,20 @@ func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
 		dedup:   map[ClerkId]lastRequest{},
 		leader:  nobody,
 		links:   make([]link, len(peers)),
+		entries: make([]Entry, 1),
+		next:    make([]int, len(peers)),
+		match:   make([]int, len(peers)),
 	}
+	kv.changed = sync.NewCond(&kv.mu)
 	if err := kv.openLog(); err != nil {
 		panic(fmt.Sprintf("cannot load data from %s: %v", dataDir, err))
 	}
 	if err := kv.loadVote(); err != nil {
 		panic(fmt.Sprintf("cannot load vote from %s: %v", dataDir, err))
+	}
+	if _, lastTerm := kv.lastEntry(); lastTerm > kv.term {
+		// the term is always saved first, so the vote file has gone missing
+		panic(fmt.Sprintf("the log in %s is newer than its vote file", dataDir))
 	}
 
 	kv.mu.Lock()
@@ -128,6 +149,8 @@ const (
 	heartbeatEvery  = 100 * time.Millisecond
 	electionTimeout = 300 * time.Millisecond // the shortest wait; the longest is double
 	peerTimeout     = 150 * time.Millisecond
+	requestTimeout  = 800 * time.Millisecond // less than the clerk's own timeout
+	maxBatch        = 500                    // most entries to send in one call
 )
 
 var errKilled = errors.New("server was killed")
@@ -135,6 +158,8 @@ var errKilled = errors.New("server was killed")
 type RequestVoteArgs struct {
 	Term      int
 	Candidate int
+	LastIndex int // the candidate's last log entry, so voters can
+	LastTerm  int // refuse one that is missing entries they have
 }
 
 type RequestVoteReply struct {
@@ -142,14 +167,21 @@ type RequestVoteReply struct {
 	Granted bool
 }
 
-// AppendEntries will carry log entries later. For now it is only a heartbeat.
+// AppendEntries copies log entries to a follower. With no entries it is
+// just a heartbeat.
 type AppendEntriesArgs struct {
-	Term   int
-	Leader int
+	Term      int
+	Leader    int
+	PrevIndex int // the entry right before the new ones
+	PrevTerm  int
+	Entries   []Entry
+	Commit    int // how far the leader has committed
 }
 
 type AppendEntriesReply struct {
-	Term int
+	Term      int
+	Success   bool
+	RetryFrom int // when Success is false: resend starting here
 }
 
 func majority(n int) int {
@@ -174,6 +206,7 @@ func (kv *KVServer) watchLeader() {
 		if kv.role != leader && time.Now().After(kv.electionAt) {
 			kv.startElection()
 		}
+		kv.changed.Broadcast() // so that waiters notice when time runs out
 		kv.mu.Unlock()
 	}
 }
@@ -187,7 +220,8 @@ func (kv *KVServer) startElection() {
 	kv.saveVote()
 	kv.resetElectionTimer()
 
-	args := RequestVoteArgs{Term: kv.term, Candidate: kv.me}
+	lastIndex, lastTerm := kv.lastEntry()
+	args := RequestVoteArgs{Term: kv.term, Candidate: kv.me, LastIndex: lastIndex, LastTerm: lastTerm}
 	votes := 1
 	if votes >= majority(len(kv.peers)) {
 		kv.becomeLeader()
@@ -207,7 +241,7 @@ func (kv *KVServer) startElection() {
 				return
 			}
 			if reply.Term > kv.term {
-				kv.stepDown(reply.Term)
+				kv.stepDown(reply.Term, nobody)
 			}
 			// the answer may be late, so check that this election is still on
 			if !reply.Granted || kv.role != candidate || kv.term != args.Term {
@@ -226,46 +260,125 @@ func (kv *KVServer) becomeLeader() {
 	kv.role = leader
 	kv.leader = kv.me
 	kv.announce("I am the leader")
+
+	// Entries from older terms only commit once one of ours follows them.
+	// Add an empty one now, so they do not wait for the next request.
+	kv.saveEntries(len(kv.entries), []Entry{{Term: kv.term}})
+	lastIndex, _ := kv.lastEntry()
 	for i := range kv.peers {
+		kv.next[i] = lastIndex // a guess; followers correct it
+		kv.match[i] = 0
 		if i != kv.me {
-			go kv.sendHeartbeats(i, kv.term)
+			go kv.replicate(i, kv.term)
 		}
 	}
+	kv.match[kv.me] = lastIndex
+	kv.advanceCommit() // enough on its own in a cluster of one
 }
 
-// stepDown joins a newer term as a follower. The caller holds kv.mu.
-func (kv *KVServer) stepDown(term int) {
+// stepDown joins a newer term as a follower, and records our vote in it (or
+// nobody). The caller holds kv.mu.
+func (kv *KVServer) stepDown(term, vote int) {
 	if kv.role == leader {
 		kv.announce("no longer the leader")
 	}
 	kv.term = term
-	kv.votedFor = nobody
+	kv.votedFor = vote
 	kv.role = follower
 	kv.leader = nobody
 	kv.saveVote()
 }
 
-// sendHeartbeats tells one server we are alive for as long as we lead this term.
-func (kv *KVServer) sendHeartbeats(peer, term int) {
+// lastEntry returns the index and term of the newest entry. The caller holds kv.mu.
+func (kv *KVServer) lastEntry() (index, term int) {
+	index = len(kv.entries) - 1
+	return index, kv.entries[index].Term
+}
+
+// leads reports whether we still lead this term. The caller holds kv.mu.
+func (kv *KVServer) leads(term int) bool {
+	return !kv.isDead() && kv.role == leader && kv.term == term
+}
+
+// replicate keeps one follower up to date for as long as we lead this term.
+// It sends new entries right away, and a heartbeat when there are none.
+func (kv *KVServer) replicate(peer, term int) {
+	var lastSent time.Time
+	failed := false
+
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
 	for {
-		kv.mu.Lock()
-		leading := !kv.isDead() && kv.role == leader && kv.term == term
-		kv.mu.Unlock()
-		if !leading {
+		for kv.leads(term) && time.Since(lastSent) < heartbeatEvery &&
+			(failed || kv.next[peer] == len(kv.entries)) {
+			kv.changed.Wait()
+		}
+		if !kv.leads(term) {
 			return
 		}
 
-		var reply AppendEntriesReply
-		args := AppendEntriesArgs{Term: term, Leader: kv.me}
-		if kv.callPeer(peer, "KVServer.AppendEntries", args, &reply) {
-			kv.mu.Lock()
-			if !kv.isDead() && reply.Term > kv.term {
-				kv.stepDown(reply.Term)
-			}
-			kv.mu.Unlock()
+		from := kv.next[peer]
+		to := min(len(kv.entries), from+maxBatch)
+		args := AppendEntriesArgs{
+			Term:      term,
+			Leader:    kv.me,
+			PrevIndex: from - 1,
+			PrevTerm:  kv.entries[from-1].Term,
+			Entries:   slices.Clone(kv.entries[from:to]),
+			Commit:    kv.commit,
 		}
-		time.Sleep(heartbeatEvery)
+		lastSent = time.Now()
+
+		kv.mu.Unlock() // never hold the lock during a network call
+		var reply AppendEntriesReply
+		failed = !kv.callPeer(peer, "KVServer.AppendEntries", args, &reply)
+		kv.mu.Lock()
+
+		if failed || !kv.leads(term) {
+			continue
+		}
+		switch {
+		case reply.Term > term:
+			kv.stepDown(reply.Term, nobody)
+		case reply.Success:
+			kv.match[peer] = to - 1
+			kv.next[peer] = to
+			kv.advanceCommit()
+		default:
+			// its log differs from ours, so go back and try from earlier
+			kv.next[peer] = max(1, min(reply.RetryFrom, from-1))
+		}
 	}
+}
+
+// advanceCommit commits what a majority now has. The caller holds kv.mu.
+func (kv *KVServer) advanceCommit() {
+	// sorted, everything from this position up is a majority of servers
+	match := slices.Clone(kv.match)
+	slices.Sort(match)
+	n := match[len(match)-majority(len(match))]
+
+	// An older term's entry can be on a majority and still be replaced, so
+	// it only counts once an entry from our own term follows it.
+	if n > kv.commit && kv.entries[n].Term == kv.term {
+		kv.commitTo(n)
+	}
+}
+
+// commitTo applies entries in order, up to and including n. The caller holds kv.mu.
+func (kv *KVServer) commitTo(n int) {
+	for kv.commit < n {
+		kv.commit++
+		kv.apply(kv.entries[kv.commit].Args)
+	}
+	kv.changed.Broadcast()
+}
+
+// CommitCount is used by the performance test.
+func (kv *KVServer) CommitCount() int {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	return kv.commit
 }
 
 // RequestVote is called by a candidate that wants our vote.
@@ -275,24 +388,37 @@ func (kv *KVServer) RequestVote(args RequestVoteArgs, reply *RequestVoteReply) e
 	if kv.isDead() {
 		return errKilled
 	}
-	if args.Term > kv.term {
-		kv.stepDown(args.Term)
+	if args.Term < kv.term {
+		reply.Term = kv.term // an old election
+		return nil
+	}
+
+	newTerm := args.Term > kv.term
+	free := newTerm || kv.votedFor == nobody || kv.votedFor == args.Candidate
+	// If its log is behind ours, it may be missing a committed entry.
+	lastIndex, lastTerm := kv.lastEntry()
+	complete := args.LastTerm > lastTerm || (args.LastTerm == lastTerm && args.LastIndex >= lastIndex)
+
+	vote := kv.votedFor
+	if newTerm {
+		vote = nobody
+	}
+	if free && complete {
+		vote = args.Candidate
+		reply.Granted = true
+		kv.resetElectionTimer()
+	}
+	if newTerm {
+		kv.stepDown(args.Term, vote)
+	} else if vote != kv.votedFor {
+		kv.votedFor = vote
+		kv.saveVote()
 	}
 	reply.Term = kv.term
-	if args.Term < kv.term {
-		return nil // an old election
-	}
-	if kv.votedFor != nobody && kv.votedFor != args.Candidate {
-		return nil // our vote this term is taken
-	}
-	kv.votedFor = args.Candidate
-	kv.saveVote()
-	kv.resetElectionTimer()
-	reply.Granted = true
 	return nil
 }
 
-// AppendEntries is called by the leader to show it is still alive.
+// AppendEntries is called by the leader to add entries and show it is alive.
 func (kv *KVServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesReply) error {
 	kv.mu.Lock()
 	defer kv.mu.Unlock()
@@ -300,7 +426,7 @@ func (kv *KVServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesRe
 		return errKilled
 	}
 	if args.Term > kv.term {
-		kv.stepDown(args.Term)
+		kv.stepDown(args.Term, nobody)
 	}
 	reply.Term = kv.term
 	if args.Term < kv.term {
@@ -309,6 +435,35 @@ func (kv *KVServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesRe
 	kv.role = follower // a candidate that lost gives up here
 	kv.leader = args.Leader
 	kv.resetElectionTimer()
+
+	// The new entries only fit if our logs match just before them.
+	if args.PrevIndex >= len(kv.entries) {
+		reply.RetryFrom = len(kv.entries) // we are missing some
+		return nil
+	}
+	if bad := kv.entries[args.PrevIndex].Term; bad != args.PrevTerm {
+		// skip back over the whole term that does not match
+		i := args.PrevIndex
+		for i > 1 && kv.entries[i-1].Term == bad {
+			i--
+		}
+		reply.RetryFrom = i
+		return nil
+	}
+
+	// Skip what we already have. The message may be an old copy, so only
+	// drop our entries when one of them really disagrees.
+	for i, e := range args.Entries {
+		index := args.PrevIndex + 1 + i
+		if index >= len(kv.entries) || kv.entries[index].Term != e.Term {
+			kv.saveEntries(index, args.Entries[i:])
+			break
+		}
+	}
+	reply.Success = true
+
+	// this message only proves that we match the leader up to its last entry
+	kv.commitTo(min(args.Commit, args.PrevIndex+len(args.Entries)))
 	return nil
 }
 
@@ -420,18 +575,26 @@ func (kv *KVServer) announce(event string) {
 }
 
 /*
-The log file is a list of records, one per write:
+The log file is a list of records. Each one is saved with a single sync:
 
 	4 bytes  length of the data
 	4 bytes  checksum of the data
-	n bytes  the ClientArgs, encoded with gob
+	n bytes  a logRecord, encoded with gob
+
+Records are only ever added at the end. To replace entries, we add a record
+whose First is an index we already have.
 */
+type logRecord struct {
+	First   int // the index of the first entry here
+	Entries []Entry
+}
+
 const recordHeader = 8
 
-// encodeRecord turns one write into the bytes we store for it.
-func encodeRecord(args ClientArgs) ([]byte, error) {
+// encodeRecord turns a record into the bytes we store for it.
+func encodeRecord(r logRecord) ([]byte, error) {
 	var data bytes.Buffer
-	if err := gob.NewEncoder(&data).Encode(args); err != nil {
+	if err := gob.NewEncoder(&data).Encode(r); err != nil {
 		return nil, err
 	}
 	record := make([]byte, recordHeader, recordHeader+data.Len())
@@ -440,9 +603,14 @@ func encodeRecord(args ClientArgs) ([]byte, error) {
 	return append(record, data.Bytes()...), nil
 }
 
-// writeLog returns only once the write is safely on disk.
-func (kv *KVServer) writeLog(args ClientArgs) {
-	record, err := encodeRecord(args)
+// saveEntries puts entries in the log starting at index first, replacing
+// anything already there. It returns once they are safely on disk. The
+// caller holds kv.mu.
+func (kv *KVServer) saveEntries(first int, entries []Entry) {
+	if first <= kv.commit {
+		panic(fmt.Sprintf("bug: entry %d is committed and must never change", first))
+	}
+	record, err := encodeRecord(logRecord{First: first, Entries: entries})
 	if err == nil {
 		_, err = kv.log.Write(record)
 	}
@@ -454,9 +622,10 @@ func (kv *KVServer) writeLog(args ClientArgs) {
 		// confirming a write that might be lost.
 		panic(fmt.Sprintf("cannot save to log: %v", err))
 	}
+	kv.entries = append(kv.entries[:first], entries...)
 }
 
-// openLog opens the log file and replays every write in it.
+// openLog opens the log file and loads every entry in it.
 func (kv *KVServer) openLog() error {
 	if err := os.MkdirAll(kv.dataDir, 0o755); err != nil {
 		return err
@@ -484,7 +653,8 @@ func (kv *KVServer) openLog() error {
 	return nil
 }
 
-// replay applies every complete record and returns where the last one ends.
+// replay loads every complete record and returns where the last one ends.
+// It does not apply them: only a leader can tell which ones are committed.
 func (kv *KVServer) replay(file *os.File) (int64, error) {
 	all, err := io.ReadAll(file)
 	if err != nil {
@@ -506,11 +676,14 @@ func (kv *KVServer) replay(file *os.File) (int64, error) {
 			// More records follow, so this one was finished and confirmed.
 			return 0, fmt.Errorf("log is damaged at byte %d", pos)
 		}
-		var args ClientArgs
-		if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&args); err != nil {
+		var r logRecord
+		if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&r); err != nil {
 			return 0, fmt.Errorf("cannot decode the record at byte %d: %w", pos, err)
 		}
-		kv.apply(args)
+		if r.First < 1 || r.First > len(kv.entries) {
+			return 0, fmt.Errorf("the record at byte %d does not follow the ones before it", pos)
+		}
+		kv.entries = append(kv.entries[:r.First], r.Entries...)
 		pos = start + length
 	}
 	return int64(pos), nil
@@ -537,36 +710,57 @@ func (kv *KVServer) ClientRequest(args ClientArgs, reply *ClientReply) error {
 	kv.mu.Lock()
 	defer kv.mu.Unlock()
 
-	if kv.isDead() {
-		reply.Err = ErrShutdown
-		return nil
-	}
-	if kv.role != leader {
-		reply.Err = ErrWrongLeader
-		if kv.leader != nobody {
-			reply.LeaderHint = kv.peers[kv.leader]
+	term := kv.term
+	deadline := time.Now().Add(requestTimeout)
+	saved := false
+	for {
+		if kv.isDead() {
+			reply.Err = ErrShutdown
+			return nil
 		}
-		return nil
-	}
+		// Done, either just now or by an earlier try of the same request.
+		last, ok := kv.dedup[args.ClerkId]
+		if ok && args.Seq <= last.Seq {
+			*reply = last.Reply
+			return nil
+		}
+		if !kv.leads(term) {
+			reply.Err = ErrWrongLeader
+			if kv.leader != nobody {
+				reply.LeaderHint = kv.peers[kv.leader]
+			}
+			return nil
+		}
+		if time.Now().After(deadline) {
+			reply.Err = ErrTimeout // no majority; the clerk will try elsewhere
+			return nil
+		}
+		if saved {
+			kv.changed.Wait()
+			continue
+		}
 
-	// a repeat gets the saved reply and changes nothing
-	last, ok := kv.dedup[args.ClerkId]
-	if ok && args.Seq <= last.Seq {
-		*reply = last.Reply
-		return nil
+		// Add it to our log, then wait for a majority. Gets go through the
+		// log too: a leader that was replaced without knowing it can never
+		// commit, so it can never answer with old data.
+		kv.saveEntries(len(kv.entries), []Entry{{Term: term, Args: args}})
+		saved = true
+		kv.match[kv.me] = len(kv.entries) - 1
+		kv.advanceCommit() // enough on its own in a cluster of one
+		kv.changed.Broadcast()
 	}
-
-	// save it before doing it; a Get changes nothing, so it is not saved
-	if args.Op != OpGet {
-		kv.writeLog(args)
-	}
-	*reply = kv.apply(args)
-	return nil
 }
 
-// apply does one operation and remembers the reply. Live requests and
-// startup replay both use it, so a restart rebuilds exactly the same state.
-func (kv *KVServer) apply(args ClientArgs) ClientReply {
+// apply does one committed operation and remembers the reply. Every server
+// applies the same entries in the same order, so they all end up the same.
+func (kv *KVServer) apply(args ClientArgs) {
+	if args.Op == "" {
+		return // a new leader's empty entry
+	}
+	// a retry can put the same request in the log twice
+	if last, ok := kv.dedup[args.ClerkId]; ok && args.Seq <= last.Seq {
+		return
+	}
 	reply := ClientReply{Err: OK}
 	switch args.Op {
 	case OpGet:
@@ -583,7 +777,6 @@ func (kv *KVServer) apply(args ClientArgs) ClientReply {
 		reply.Value = old
 	}
 	kv.dedup[args.ClerkId] = lastRequest{Seq: args.Seq, Reply: reply}
-	return reply
 }
 
 /*
@@ -597,6 +790,7 @@ func (kv *KVServer) Kill() {
 	// the lock lets a request that is still saving finish first
 	kv.mu.Lock()
 	defer kv.mu.Unlock()
+	kv.changed.Broadcast()
 	kv.log.Close()
 	for i := range kv.links {
 		l := &kv.links[i]

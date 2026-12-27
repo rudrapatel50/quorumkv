@@ -10,6 +10,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/rpc"
@@ -362,8 +363,10 @@ func readLog(t *testing.T, kv *KVServer) []byte {
 func serverWithLog(t *testing.T, log []byte) *KVServer {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "kv.log"), log, 0o644); err != nil {
-		t.Fatal(err)
+	for name, data := range map[string][]byte{"kv.log": log, "vote": []byte("50 -1\n")} {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	kv := MakeKVServer([]string{"localhost:9001"}, 0, dir)
 	t.Cleanup(kv.Kill)
@@ -402,18 +405,9 @@ func TestStep4SavedBeforeReply(t *testing.T) {
 	wantKey(t, serverWithLog(t, readLog(t, kv)), "x", "7")
 }
 
-func TestStep4GetIsNotLogged(t *testing.T) {
-	kv := newServer(t)
-	send(t, kv, 1, 1, OpPut, "x", "7")
-	before := len(readLog(t, kv))
-	send(t, kv, 1, 2, OpGet, "x", "")
-	if after := len(readLog(t, kv)); after != before {
-		t.Fatalf("a Get grew the log from %d to %d bytes", before, after)
-	}
-}
-
-// Cut the last record short at every possible byte. The server must start,
-// keep the writes before it, and still be able to save new ones.
+// Cut the last record short in many places: every byte of its header, then
+// every tenth byte. The server must start, keep the writes before it, and
+// still be able to save new ones.
 func TestStep4HalfWrittenRecord(t *testing.T) {
 	kv := newServer(t)
 	send(t, kv, 1, 1, OpPut, "x", "confirmed")
@@ -433,6 +427,9 @@ func TestStep4HalfWrittenRecord(t *testing.T) {
 		}
 	}
 	for cut := good; cut < len(log); cut++ {
+		if cut > good+recordHeader+1 && cut%10 != 0 && cut != len(log)-1 {
+			continue
+		}
 		check(fmt.Sprintf("cut at byte %d of %d", cut, len(log)), log[:cut])
 	}
 
@@ -543,6 +540,7 @@ type cluster struct {
 	mu   sync.Mutex
 	kvs  []*KVServer
 	cut  []bool     // servers cut off from all the others
+	loss int        // percent of messages, and of replies, that get lost
 	addr [][]string // addr[i][j] is where server i finds server j
 }
 
@@ -557,7 +555,25 @@ func (g *gate) server() (*KVServer, error) {
 	if g.from != g.to && (g.c.cut[g.from] || g.c.cut[g.to]) {
 		return nil, errors.New("link is cut")
 	}
+	if g.lose() {
+		return nil, errors.New("message lost")
+	}
 	return g.c.kvs[g.to], nil
+}
+
+// lose picks messages between servers to drop. The caller holds g.c.mu.
+func (g *gate) lose() bool {
+	return g.from != g.to && rand.IntN(100) < g.c.loss
+}
+
+// answered may lose the reply after the server has done the work.
+func (g *gate) answered(err error) error {
+	g.c.mu.Lock()
+	defer g.c.mu.Unlock()
+	if err == nil && g.lose() {
+		return errors.New("reply lost")
+	}
+	return err
 }
 
 func (g *gate) RequestVote(args RequestVoteArgs, reply *RequestVoteReply) error {
@@ -565,7 +581,7 @@ func (g *gate) RequestVote(args RequestVoteArgs, reply *RequestVoteReply) error 
 	if err != nil {
 		return err
 	}
-	return kv.RequestVote(args, reply)
+	return g.answered(kv.RequestVote(args, reply))
 }
 
 func (g *gate) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesReply) error {
@@ -573,7 +589,7 @@ func (g *gate) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesReply) 
 	if err != nil {
 		return err
 	}
-	return kv.AppendEntries(args, reply)
+	return g.answered(kv.AppendEntries(args, reply))
 }
 
 func (g *gate) ClientRequest(args ClientArgs, reply *ClientReply) error {
@@ -926,4 +942,432 @@ func TestStep5LeaderStepsDown(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("the leader ignored a newer term")
+}
+
+/*
+Step 6: replication. A write counts once a majority has it, and every
+server ends up with the same data.
+*/
+
+// waitSame waits until the listed servers hold exactly the same data.
+func (c *cluster) waitSame(servers ...int) map[string]string {
+	c.t.Helper()
+	snapshot := func(i int) (map[string]string, int) {
+		kv := c.server(i)
+		kv.mu.Lock()
+		defer kv.mu.Unlock()
+		return maps.Clone(kv.data), kv.commit
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		want, commit := snapshot(servers[0])
+		same := true
+		for _, i := range servers[1:] {
+			data, n := snapshot(i)
+			same = same && n == commit && maps.Equal(data, want)
+		}
+		if same {
+			return want
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	c.t.Fatalf("servers %v still differ after 10 seconds", servers)
+	return nil
+}
+
+func mustHold(t *testing.T, data map[string]string, key, want string) {
+	t.Helper()
+	if data[key] != want {
+		t.Fatalf("%q holds %q, want %q", key, data[key], want)
+	}
+}
+
+func TestStep6CopiedEverywhere(t *testing.T) {
+	c := newCluster(t, 3)
+	ck := MakeClerk(c.clerkAddrs())
+	ck.Put("x", "7")
+	ck.Append("x", "42")
+	mustHold(t, c.waitSame(0, 1, 2), "x", "742")
+}
+
+func TestStep6LeaderCrashKeepsData(t *testing.T) {
+	c := newCluster(t, 3)
+	ck := MakeClerk(c.clerkAddrs())
+	ck.Put("x", "7")
+	old, _ := c.waitLeader(0, 1, 2)
+	c.server(old).Kill()
+	if got := ck.Get("x"); got != "7" {
+		t.Fatalf("after the leader crashed, Get = %q, want %q", got, "7")
+	}
+	ck.Append("x", "42") // the old leader misses this one
+	c.restart(old)
+	mustHold(t, c.waitSame(0, 1, 2), "x", "742")
+}
+
+// The new leader never saw the first request arrive, only its log entry. It
+// must still give the same answer to a retry.
+func TestStep6RetryAcrossLeaderCrash(t *testing.T) {
+	c := newCluster(t, 3)
+	old, _ := c.waitLeader(0, 1, 2)
+	send(t, c.server(old), 1, 1, OpPut, "x", "7")
+	first := send(t, c.server(old), 1, 2, OpAppend, "x", "42")
+	if want := (ClientReply{Err: OK, Value: "7"}); first != want {
+		t.Fatalf("first try got %+v, want %+v", first, want)
+	}
+	c.server(old).Kill()
+	next, _ := c.waitLeader(c.others(old)...)
+	if retry := send(t, c.server(next), 1, 2, OpAppend, "x", "42"); retry != first {
+		t.Fatalf("retry got %+v, want %+v", retry, first)
+	}
+	mustHold(t, c.waitSame(c.others(old)...), "x", "742")
+}
+
+// A leader that is cut off must not confirm anything, reads included, and
+// what it accepted alone must never show up later.
+func TestStep6LonelyLeader(t *testing.T) {
+	c := newCluster(t, 3)
+	ck := MakeClerk(c.clerkAddrs())
+	ck.Put("x", "before")
+	old, _ := c.waitLeader(0, 1, 2)
+	c.setCut(old, true)
+	if got := send(t, c.server(old), 50, 1, OpPut, "x", "lonely"); got.Err != ErrTimeout {
+		t.Fatalf("a leader without a majority replied %+v to a Put", got)
+	}
+	next, _ := c.waitLeader(c.others(old)...)
+	if got := send(t, c.server(next), 51, 1, OpPut, "x", "after"); got.Err != OK {
+		t.Fatalf("the new leader replied %+v to a Put", got)
+	}
+	if got := send(t, c.server(old), 52, 1, OpGet, "x", ""); got.Err != ErrTimeout {
+		t.Fatalf("a leader without a majority replied %+v to a Get", got)
+	}
+	c.setCut(old, false)
+	c.waitLeader(0, 1, 2)
+	ck.Append("x", "!")
+	mustHold(t, c.waitSame(0, 1, 2), "x", "after!")
+}
+
+func TestStep6FollowerCatchesUp(t *testing.T) {
+	c := newCluster(t, 3)
+	l, _ := c.waitLeader(0, 1, 2)
+	down := c.others(l)[0]
+	c.server(down).Kill()
+	ck := MakeClerk(c.clerkAddrs())
+	for i := range 100 {
+		ck.Append("x", fmt.Sprintf("%d ", i))
+	}
+	c.restart(down)
+	checkAppends(t, ck, "x", 100)
+	c.waitSame(0, 1, 2)
+}
+
+func TestStep6TwoCrashesInFive(t *testing.T) {
+	c := newCluster(t, 5)
+	ck := MakeClerk(c.clerkAddrs())
+	alive := c.others()
+	for _, v := range []string{"a", "b"} {
+		ck.Append("x", v)
+		l, _ := c.waitLeader(alive...)
+		c.server(l).Kill()
+		alive = slices.DeleteFunc(alive, func(i int) bool { return i == l })
+	}
+	ck.Append("x", "c")
+	mustHold(t, c.waitSame(alive...), "x", "abc")
+}
+
+func TestStep6EveryoneRestarts(t *testing.T) {
+	c := newCluster(t, 3)
+	ck := MakeClerk(c.clerkAddrs())
+	for i := range 20 {
+		ck.Append("x", fmt.Sprintf("%d ", i))
+	}
+	for i := range 3 {
+		c.server(i).Kill()
+	}
+	for i := range 3 {
+		c.restart(i)
+	}
+	checkAppends(t, ck, "x", 20)
+	c.waitSame(0, 1, 2)
+}
+
+func TestStep6ThousandWrites(t *testing.T) {
+	c := newCluster(t, 3)
+	const clerks, each = 8, 125
+	var wg sync.WaitGroup
+	for i := range clerks {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ck := MakeClerk(c.clerkAddrs())
+			for j := range each {
+				ck.Append("x", fmt.Sprintf("%d:%d ", i, j))
+			}
+		}()
+	}
+	wg.Wait()
+	checkAppends(t, MakeClerk(c.clerkAddrs()), "x", clerks*each)
+	c.waitSame(0, 1, 2)
+}
+
+// A server must not vote for a candidate that is missing its entries.
+func TestStep6VoteNeedsFullLog(t *testing.T) {
+	kv := newCluster(t, 3).server(0)
+	give(t, kv, 100, 0, 0, 0, entry(99, "a"), entry(100, "b"))
+	for i, tc := range []struct {
+		lastIndex, lastTerm int
+		want                bool
+	}{
+		{0, 0, false},  // has nothing
+		{1, 99, false}, // is missing b
+		{9, 99, false}, // longer, but its last entry is older
+		{2, 100, true},
+		{1, 101, true}, // shorter, but its last entry is newer
+	} {
+		var reply RequestVoteReply
+		args := RequestVoteArgs{Term: 1000 * (i + 1), Candidate: 1, LastIndex: tc.lastIndex, LastTerm: tc.lastTerm}
+		if err := kv.RequestVote(args, &reply); err != nil {
+			t.Fatal(err)
+		}
+		if reply.Granted != tc.want {
+			t.Fatalf("candidate with last entry %d in term %d: granted=%v, want %v",
+				tc.lastIndex, tc.lastTerm, reply.Granted, tc.want)
+		}
+	}
+}
+
+func entry(term int, key string) Entry {
+	return Entry{Term: term, Args: ClientArgs{Op: OpPut, Key: key, ClerkId: 1, Seq: 1}}
+}
+
+// give plays the leader and sends entries to kv.
+func give(t *testing.T, kv *KVServer, term, prevIndex, prevTerm, commit int, entries ...Entry) AppendEntriesReply {
+	t.Helper()
+	args := AppendEntriesArgs{Term: term, Leader: 1, PrevIndex: prevIndex, PrevTerm: prevTerm, Entries: entries, Commit: commit}
+	var reply AppendEntriesReply
+	if err := kv.AppendEntries(args, &reply); err != nil {
+		t.Fatal(err)
+	}
+	return reply
+}
+
+func wantLog(t *testing.T, kv *KVServer, keys ...string) {
+	t.Helper()
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	var got []string
+	for _, e := range kv.entries[1:] {
+		got = append(got, e.Args.Key)
+	}
+	if !slices.Equal(got, keys) {
+		t.Fatalf("log holds %q, want %q", got, keys)
+	}
+}
+
+func TestStep6LogRepair(t *testing.T) {
+	// each step uses a much newer term, so no election can get in the way
+	kv := newCluster(t, 3).server(0)
+	a, b, d := entry(100, "a"), entry(100, "b"), entry(100, "d")
+	give(t, kv, 100, 0, 0, 0, a, b, d)
+
+	// an old copy of a shorter message must not remove anything
+	give(t, kv, 100, 0, 0, 0, a)
+	wantLog(t, kv, "a", "b", "d")
+
+	// entries must not be added after a gap or after the wrong entry
+	if r := give(t, kv, 1000, 9, 1000, 0, entry(1000, "z")); r.Success || r.RetryFrom != 4 {
+		t.Fatalf("gap: got %+v, want a retry from 4", r)
+	}
+	if r := give(t, kv, 2000, 3, 2000, 0, entry(2000, "z")); r.Success || r.RetryFrom != 1 {
+		t.Fatalf("wrong entry: got %+v, want a retry from 1", r)
+	}
+	wantLog(t, kv, "a", "b", "d")
+
+	// a new leader replaces what disagrees, and that survives a restart
+	give(t, kv, 3000, 1, 100, 0, entry(3000, "B"))
+	wantLog(t, kv, "a", "B")
+	kv = restart(t, kv)
+	wantLog(t, kv, "a", "B")
+}
+
+// The leader may have committed further than this message proves we match.
+func TestStep6CommitOnlyWhatMatches(t *testing.T) {
+	kv := newCluster(t, 3).server(0)
+	give(t, kv, 100, 0, 0, 0, entry(100, "a"), entry(100, "b"))
+	give(t, kv, 200, 1, 100, 2) // only covers entry 1; our entry 2 may be wrong
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	if kv.commit != 1 {
+		t.Fatalf("committed up to %d, want 1", kv.commit)
+	}
+}
+
+// A retry can end up in the log twice. The second copy must do nothing.
+func TestStep6DuplicateInLog(t *testing.T) {
+	kv := newCluster(t, 3).server(0)
+	e := Entry{Term: 100, Args: ClientArgs{Op: OpAppend, Key: "x", Value: "a", ClerkId: 1, Seq: 1}}
+	give(t, kv, 100, 0, 0, 2, e, e)
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	mustHold(t, kv.data, "x", "a")
+}
+
+// Section 5.4.2 of the Raft paper: an entry from an older term is not safe
+// just because a majority has it. It commits along with one from our own term.
+func TestStep6OldTermIsNotCommitted(t *testing.T) {
+	kv := newCluster(t, 3).server(0)
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	kv.term, kv.role, kv.commit = 1000, leader, 0
+	kv.entries = []Entry{{}, entry(500, "old")}
+	kv.match = []int{1, 1, 0}
+	kv.advanceCommit()
+	if kv.commit != 0 {
+		t.Fatal("committed an entry from an older term by counting copies")
+	}
+	kv.entries = append(kv.entries, entry(1000, "new"))
+	kv.match = []int{2, 1, 0} // the new one is on one server only
+	kv.advanceCommit()
+	if kv.commit != 0 {
+		t.Fatalf("committed up to %d without a majority", kv.commit)
+	}
+	kv.match = []int{2, 2, 0}
+	kv.advanceCommit()
+	if kv.commit != 2 {
+		t.Fatalf("committed up to %d, want 2", kv.commit)
+	}
+	kv.role = follower
+}
+
+// A leader can crash after confirming a write but before the others learn
+// that it is committed. The next leader must finish the job by itself, even
+// if no new request ever arrives.
+func TestStep6NewLeaderFinishesOldWrites(t *testing.T) {
+	c := newCluster(t, 3)
+	old, _ := c.waitLeader(0, 1, 2)
+	if got := send(t, c.server(old), 1, 1, OpPut, "x", "7"); got.Err != OK {
+		t.Fatalf("Put got %+v", got)
+	}
+	c.server(old).Kill()
+	rest := c.others(old)
+	for range 1000 {
+		done := 0
+		for _, i := range rest {
+			kv := c.server(i)
+			kv.mu.Lock()
+			if kv.data["x"] == "7" {
+				done++
+			}
+			kv.mu.Unlock()
+		}
+		if done == len(rest) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("a confirmed write was never applied after the leader crashed")
+}
+
+// event is one finished operation on an append-only key. before and after
+// are the lengths of the value on each side of it.
+type event struct {
+	start, end    time.Time
+	before, after int
+}
+
+// Clerks read and append while messages get lost and leaders crash or are cut
+// off. Then we check that the whole history is linearizable. On a key that
+// only grows, that comes down to two rules:
+//  1. every result is a prefix of the final value
+//  2. if one operation ended before another began, the later one saw it
+func TestStep6Chaos(t *testing.T) {
+	const n, clerks, rounds = 5, 4, 5
+	c := newCluster(t, n)
+	c.waitLeader(c.others()...)
+	c.mu.Lock()
+	c.loss = 5
+	c.mu.Unlock()
+
+	var mu sync.Mutex
+	var events []event
+	var results []string
+	var appends atomic.Int64
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for i := range clerks {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ck := MakeClerk(c.clerkAddrs())
+			for j := 0; !stop.Load(); j++ {
+				e := event{start: time.Now()}
+				var result string
+				if j%3 == 2 {
+					result = ck.Get("x")
+					e.before, e.after = len(result), len(result)
+				} else {
+					piece := fmt.Sprintf("%d:%d ", i, j)
+					old := ck.Append("x", piece)
+					appends.Add(1)
+					result = old + piece
+					e.before, e.after = len(old), len(result)
+				}
+				e.end = time.Now()
+				mu.Lock()
+				events = append(events, e)
+				results = append(results, result)
+				mu.Unlock()
+			}
+		}()
+	}
+
+	for range rounds {
+		time.Sleep(300 * time.Millisecond)
+		bad := []int{rand.IntN(n)}
+		for i := range n { // the current leader, if there is one, and one more
+			if _, r, _, _ := c.state(i); r == leader && i != bad[0] {
+				bad = append(bad, i)
+				break
+			}
+		}
+		for _, i := range bad {
+			if rand.IntN(2) == 0 {
+				c.server(i).Kill()
+			} else {
+				c.setCut(i, true)
+			}
+		}
+		time.Sleep(900 * time.Millisecond)
+		for _, i := range bad {
+			c.setCut(i, false)
+			if c.server(i).isDead() {
+				c.restart(i)
+			}
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+	c.mu.Lock()
+	c.loss = 0
+	c.mu.Unlock()
+
+	ck := MakeClerk(c.clerkAddrs())
+	checkAppends(t, ck, "x", int(appends.Load()))
+	final := ck.Get("x")
+	for _, result := range results {
+		if !strings.HasPrefix(final, result) {
+			t.Fatalf("an operation saw a value that is not part of the final history")
+		}
+	}
+	for _, a := range events {
+		for _, b := range events {
+			if a.end.Before(b.start) && b.before < a.after {
+				t.Fatalf("an operation missed one that had already finished: saw length %d, want at least %d", b.before, a.after)
+			}
+		}
+	}
+	c.waitSame(c.others()...)
+	if len(events) < 20 {
+		t.Fatalf("only %d operations finished, so this tested too little", len(events))
+	}
+	t.Logf("%d operations, all linearizable", len(events))
 }

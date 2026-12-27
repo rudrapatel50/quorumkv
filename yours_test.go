@@ -592,6 +592,14 @@ func (g *gate) Status(args StatusArgs, reply *StatusReply) error {
 	return g.answered(kv.Status(args, reply))
 }
 
+func (g *gate) InstallSnapshot(args InstallSnapshotArgs, reply *InstallSnapshotReply) error {
+	kv, err := g.server()
+	if err != nil {
+		return err
+	}
+	return g.answered(kv.InstallSnapshot(args, reply))
+}
+
 func (g *gate) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesReply) error {
 	kv, err := g.server()
 	if err != nil {
@@ -1437,7 +1445,7 @@ func chaos(t *testing.T, wipe bool) {
 	if len(events) < 20 {
 		t.Fatalf("only %d operations finished, so this tested too little", len(events))
 	}
-	t.Logf("%d operations, all linearizable", len(events))
+	t.Logf("%d operations, all linearizable, log trimmed up to %d", len(events), logBase(c.server(0)))
 }
 
 /*
@@ -1640,3 +1648,261 @@ func TestStep7CutOffLeaderStepsDown(t *testing.T) {
 
 // Like step 6, but every round one server also loses its disk.
 func TestStep7ChaosWithWipes(t *testing.T) { chaos(t, true) }
+
+/*
+Step 8: snapshots. The log must stay small, and nothing may get lost when
+old entries are dropped.
+*/
+
+// trimOften makes snapshots happen all the time. Call it before starting servers.
+func trimOften(t *testing.T) {
+	oldAfter, oldKeep := trimAfter, keepEntries
+	trimAfter, keepEntries = 1000, 3
+	t.Cleanup(func() { trimAfter, keepEntries = oldAfter, oldKeep })
+}
+
+func logBase(kv *KVServer) int {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	return kv.base
+}
+
+// Ten thousand writes, sent in batches so that this does not take a minute.
+func TestStep8LogStaysSmall(t *testing.T) {
+	kv := loneServer(t)
+	const total, batch = 10000, 50
+	largest := 0
+	for n := 0; n < total; n += batch {
+		var entries []Entry
+		for i := n + 1; i <= n+batch; i++ {
+			entries = append(entries, Entry{Term: 100, Args: ClientArgs{
+				Op: OpPut, Key: fmt.Sprint(i % 100), Value: fmt.Sprint(i), ClerkId: 1, Seq: Seq(i)}})
+		}
+		prevTerm := 100
+		if n == 0 {
+			prevTerm = 0
+		}
+		if r := give(t, kv, 100, n, prevTerm, n+batch, entries...); !r.Success {
+			t.Fatalf("batch at %d failed: %+v", n, r)
+		}
+		largest = max(largest, len(readLog(t, kv)))
+	}
+	if limit := 3 * trimAfter / 2; largest > limit {
+		t.Fatalf("the log file reached %d bytes, want at most %d", largest, limit)
+	}
+	kv.mu.Lock()
+	inMemory, commit := len(kv.entries), kv.commit
+	kv.mu.Unlock()
+	if commit != total || inMemory > total/2 {
+		t.Fatalf("committed %d entries and still hold %d", commit, inMemory)
+	}
+	kv = restart(t, kv)
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	if kv.base == 0 || kv.commit < kv.base {
+		t.Fatalf("did not restart from a snapshot: base %d, commit %d", kv.base, kv.commit)
+	}
+	t.Logf("largest log file: %d bytes", largest)
+}
+
+// The retry table must survive in the snapshot, or a retry would count twice.
+func TestStep8RestartFromSnapshot(t *testing.T) {
+	trimOften(t)
+	kv := newServer(t)
+	send(t, kv, 1, 1, OpPut, "x", "7")
+	first := send(t, kv, 1, 2, OpAppend, "x", "42")
+	for i := range 40 {
+		send(t, kv, 2, Seq(i+1), OpPut, "y", fmt.Sprint(i))
+	}
+	for range 2 {
+		kv = restart(t, kv)
+		if logBase(kv) < 3 {
+			t.Fatal("the first writes are still in the log, so this tested nothing")
+		}
+		if retry := send(t, kv, 1, 2, OpAppend, "x", "42"); retry != first {
+			t.Fatalf("retry got %+v, want %+v", retry, first)
+		}
+		wantKey(t, kv, "x", "742")
+		wantKey(t, kv, "y", "39")
+	}
+}
+
+// A crash while trimming leaves a half-written new file next to the old one.
+func TestStep8CrashWhileTrimming(t *testing.T) {
+	kv := newServer(t)
+	send(t, kv, 1, 1, OpPut, "x", "7")
+	if err := os.WriteFile(kv.logPath()+".tmp", []byte("half a snaps"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	kv = restart(t, kv)
+	wantKey(t, kv, "x", "7")
+}
+
+// The follower needs entries that everyone else has dropped. The big value
+// makes the snapshot take several pieces.
+func TestStep8FarBehindFollower(t *testing.T) {
+	trimOften(t)
+	c := newCluster(t, 3)
+	ck := MakeClerk(c.clerkAddrs())
+	ck.Put("x", "7")
+	l, _ := c.waitLeader(0, 1, 2)
+	down := c.others(l)[0]
+	c.waitSame(0, 1, 2)
+	c.server(down).Kill()
+	big := strings.Repeat("0123456789", 100_000)
+	for i := range 60 {
+		ck.Append("x", fmt.Sprint(i%10))
+	}
+	ck.Put("big", big) // last: a big snapshot makes the next trim wait longer
+	c.server(down).mu.Lock()
+	had, _ := c.server(down).lastEntry()
+	c.server(down).mu.Unlock()
+	c.restart(down)
+	data := c.waitSame(0, 1, 2)
+	if data["big"] != big || len(data["x"]) != 61 {
+		t.Fatalf("wrong data: big has %d bytes, x has %d", len(data["big"]), len(data["x"]))
+	}
+	if base := logBase(c.server(l)); base <= had {
+		t.Fatalf("the leader still had every entry (base %d, follower had %d), so this tested nothing", base, had)
+	}
+	// it must be able to lead with what it got
+	c.server(c.others(down)[0]).Kill()
+	if got := ck.Get("big"); got != big {
+		t.Fatal("lost the big value after a crash")
+	}
+}
+
+func TestStep8WipedServerGetsSnapshot(t *testing.T) {
+	trimOften(t)
+	c := newCluster(t, 3)
+	ck := MakeClerk(c.clerkAddrs())
+	for i := range 40 {
+		ck.Append("x", fmt.Sprintf("%d ", i))
+	}
+	l, _ := c.waitLeader(0, 1, 2)
+	wiped := c.others(l)[0]
+	c.wipe(wiped)
+	c.waitJoined(wiped)
+	c.waitSame(0, 1, 2)
+	if logBase(c.server(wiped)) == 0 {
+		t.Fatal("it did not get a snapshot, so this tested nothing")
+	}
+	checkAppends(t, ck, "x", 40)
+}
+
+// install plays the leader and sends a snapshot in pieces of the given size.
+func install(t *testing.T, kv *KVServer, term, pieceSize int, snap Snapshot) InstallSnapshotReply {
+	t.Helper()
+	record, err := encodeRecord(logRecord{Snapshot: &snap})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reply InstallSnapshotReply
+	for offset := 0; offset < len(record); offset += pieceSize {
+		end := min(offset+pieceSize, len(record))
+		reply = InstallSnapshotReply{}
+		args := InstallSnapshotArgs{Term: term, Leader: 1, Index: snap.Index, Offset: offset, Piece: record[offset:end], Last: end == len(record)}
+		if err := kv.InstallSnapshot(args, &reply); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return reply
+}
+
+func TestStep8InstallSnapshot(t *testing.T) {
+	kv := loneServer(t)
+	give(t, kv, 100, 0, 0, 1, entry(100, "a"), entry(100, "b"), entry(100, "c"))
+
+	// b and c agree with the snapshot, so c must stay in the log
+	snap := Snapshot{Index: 2, Term: 100, Data: map[string]string{"from": "snapshot"}}
+	if r := install(t, kv, 1000, 10, snap); !r.Installed {
+		t.Fatalf("got %+v, want it installed", r)
+	}
+	wantLog(t, kv, "c")
+
+	// an older one must not take us back
+	if r := install(t, kv, 1000, 1000, Snapshot{Index: 1, Term: 100}); !r.Installed {
+		t.Fatalf("got %+v for an old snapshot, want installed", r)
+	}
+	check := func(want string) {
+		t.Helper()
+		kv.mu.Lock()
+		defer kv.mu.Unlock()
+		mustHold(t, kv.data, "from", want)
+	}
+	check("snapshot")
+
+	// our entry 3 is from another term than the snapshot says, so it goes,
+	// and so does everything after it
+	give(t, kv, 1000, 3, 100, 2, entry(1000, "d"))
+	wantLog(t, kv, "c", "d")
+	install(t, kv, 2000, 1000, Snapshot{Index: 3, Term: 1500, Data: map[string]string{"from": "second"}})
+	wantLog(t, kv)
+	check("second")
+	kv = restart(t, kv)
+	wantLog(t, kv)
+	check("second")
+
+	// new entries go right after it, and old copies of messages do no harm
+	if r := give(t, kv, 3000, 3, 1500, 3, entry(3000, "e")); !r.Success {
+		t.Fatalf("got %+v right after the snapshot", r)
+	}
+	if r := give(t, kv, 3000, 0, 0, 3, entry(100, "a"), entry(100, "b")); !r.Success {
+		t.Fatalf("got %+v for entries that were trimmed", r)
+	}
+	if r := give(t, kv, 3000, 1, 100, 3, entry(100, "b"), entry(1500, "?"), entry(3000, "e"), entry(3000, "f")); !r.Success {
+		t.Fatalf("got %+v for entries that were partly trimmed", r)
+	}
+	wantLog(t, kv, "e", "f")
+}
+
+func TestStep8PiecesMustFit(t *testing.T) {
+	kv := loneServer(t)
+	encode := func(value string) []byte {
+		b, err := encodeRecord(logRecord{Snapshot: &Snapshot{Index: 5, Term: 100, Data: map[string]string{"x": value}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	piece := func(offset int, b []byte, last bool) InstallSnapshotReply {
+		var reply InstallSnapshotReply
+		kv.InstallSnapshot(InstallSnapshotArgs{Term: 100, Leader: 1, Index: 5, Offset: offset, Piece: b, Last: last}, &reply)
+		return reply
+	}
+	one, two := encode("one"), encode("two")
+	piece(0, one[:20], false)
+	if r := piece(30, one[30:40], false); !r.Restart {
+		t.Fatalf("missing piece: got %+v, want a restart right away", r)
+	}
+	piece(0, one[:20], false)
+	if r := piece(30, one[30:], true); !r.Restart {
+		t.Fatalf("missing piece: got %+v, want a restart", r)
+	}
+	piece(0, one[:20], false)
+	if r := piece(20, two[20:], true); !r.Restart {
+		t.Fatalf("mixed pieces: got %+v, want a restart", r)
+	}
+	if n := kv.CommitCount(); n != 0 {
+		t.Fatalf("used a broken snapshot, commit is %d", n)
+	}
+}
+
+// The entry that lets a wiped server vote again can be inside a snapshot.
+func TestStep8JoinInsideSnapshot(t *testing.T) {
+	kv := joiningServer(t)
+	snap := Snapshot{Index: 5, Term: 100, Joined: map[string]uint64{"0": 12345}}
+	if r := install(t, kv, 100, 1000, snap); !r.Installed || r.Joining == 0 {
+		t.Fatalf("got %+v, want installed but still joining", r)
+	}
+	snap.Index, snap.Joined = 6, map[string]uint64{"0": joinNumber(kv)}
+	if r := install(t, kv, 100, 1000, snap); !r.Installed || r.Joining != 0 {
+		t.Fatalf("got %+v, want a finished join", r)
+	}
+}
+
+// Crashes, cuts, wiped disks and lost messages, with constant snapshots.
+func TestStep8Chaos(t *testing.T) {
+	trimOften(t)
+	chaos(t, true)
+}

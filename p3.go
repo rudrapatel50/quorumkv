@@ -29,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,7 +66,8 @@ type KVServer struct {
 	dedup map[ClerkId]lastRequest
 	log   *os.File // the file that entries are saved in
 
-	entries []Entry    // the log; entries[0] is a placeholder, real ones start at 1
+	entries []Entry    // the log after index base; entries[0] only holds the term at base
+	base    int        // everything up to here was trimmed and lives in the snapshot
 	commit  int        // entries up to here are on a majority and applied to data
 	next    []int      // leader only: the next entry to send to each server
 	match   []int      // leader only: the last entry each server is known to have
@@ -86,6 +88,13 @@ type KVServer struct {
 	joining uint64
 	started time.Time
 	joinFor []uint64 // leader only: the join we last added an entry for
+
+	// Part of the replicated state, like data: each server's latest join.
+	joined map[string]uint64
+
+	logGrown     int    // bytes added to the log file since it was last trimmed
+	snapshotSize int    // bytes the last trim wrote
+	incoming     []byte // the pieces of a snapshot the leader is sending us
 }
 
 // Entry is one request in the log, and the term of the leader that added it.
@@ -125,6 +134,7 @@ func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
 		heardFrom: make([]time.Time, len(peers)),
 		joinFor:   make([]uint64, len(peers)),
 		started:   time.Now(),
+		joined:    map[string]uint64{},
 	}
 	kv.changed = sync.NewCond(&kv.mu)
 	if err := kv.checkDisk(); err != nil {
@@ -192,7 +202,8 @@ func (kv *KVServer) Status(args StatusArgs, reply *StatusReply) error {
 		return errKilled
 	}
 	reply.Term = kv.term
-	reply.Empty = len(kv.entries) == 1
+	lastIndex, _ := kv.lastEntry()
+	reply.Empty = lastIndex == 0
 	return nil
 }
 
@@ -263,7 +274,8 @@ func (kv *KVServer) startNewCluster() {
 			kv.mu.Unlock()
 			return
 		}
-		if allEmpty && len(kv.entries) == 1 {
+		lastIndex, _ := kv.lastEntry()
+		if allEmpty && lastIndex == 0 {
 			// We may have voted in the newest term, so only vote after it.
 			kv.term = max(kv.term, newest)
 			kv.finishJoin(kv.me)
@@ -432,9 +444,10 @@ func (kv *KVServer) becomeLeader() {
 	kv.role = leader
 	kv.leader = kv.me
 	kv.announce("I am the leader")
+	lastIndex, _ := kv.lastEntry()
 
 	for i := range kv.peers {
-		kv.next[i] = len(kv.entries) // a guess; followers correct it
+		kv.next[i] = lastIndex + 1 // a guess; followers correct it
 		kv.match[i] = 0
 		kv.heardFrom[i] = time.Now()
 		kv.joinFor[i] = 0
@@ -450,8 +463,9 @@ func (kv *KVServer) becomeLeader() {
 // addEntry puts a new entry in our own log. The caller holds kv.mu and is
 // the leader.
 func (kv *KVServer) addEntry(args ClientArgs) {
-	kv.saveEntries(len(kv.entries), []Entry{{Term: kv.term, Args: args}})
-	kv.match[kv.me] = len(kv.entries) - 1
+	lastIndex, _ := kv.lastEntry()
+	kv.saveEntries(lastIndex+1, []Entry{{Term: kv.term, Args: args}})
+	kv.match[kv.me] = lastIndex + 1
 	kv.advanceCommit() // enough on its own in a cluster of one
 	kv.changed.Broadcast()
 }
@@ -471,8 +485,19 @@ func (kv *KVServer) stepDown(term, vote int) {
 
 // lastEntry returns the index and term of the newest entry. The caller holds kv.mu.
 func (kv *KVServer) lastEntry() (index, term int) {
-	index = len(kv.entries) - 1
-	return index, kv.entries[index].Term
+	index = kv.base + len(kv.entries) - 1
+	return index, kv.termAt(index)
+}
+
+// termAt returns the term of the entry at index, which must be from base to
+// the end of the log. The caller holds kv.mu.
+func (kv *KVServer) termAt(index int) int {
+	return kv.entries[index-kv.base].Term
+}
+
+// entriesFrom returns the entries at index from and later. The caller holds kv.mu.
+func (kv *KVServer) entriesFrom(from int) []Entry {
+	return kv.entries[from-kv.base:]
 }
 
 // leads reports whether we still lead this term. The caller holds kv.mu.
@@ -488,58 +513,80 @@ func (kv *KVServer) replicate(peer, term int) {
 
 	kv.mu.Lock()
 	defer kv.mu.Unlock()
+	upToDate := func() bool {
+		lastIndex, _ := kv.lastEntry()
+		return kv.next[peer] > lastIndex
+	}
 	for {
-		for kv.leads(term) && time.Since(lastSent) < heartbeatEvery &&
-			(failed || kv.next[peer] == len(kv.entries)) {
+		for kv.leads(term) && time.Since(lastSent) < heartbeatEvery && (failed || upToDate()) {
 			kv.changed.Wait()
 		}
 		if !kv.leads(term) {
 			return
 		}
+		lastSent = time.Now()
 
 		from := kv.next[peer]
-		to := min(len(kv.entries), from+maxBatch)
+		if from <= kv.base {
+			// it needs entries we no longer have
+			failed = !kv.sendSnapshot(peer, term)
+			continue
+		}
+		entries := kv.entriesFrom(from)
+		entries = slices.Clone(entries[:min(len(entries), maxBatch)])
 		args := AppendEntriesArgs{
 			Term:      term,
 			Leader:    kv.me,
 			PrevIndex: from - 1,
-			PrevTerm:  kv.entries[from-1].Term,
-			Entries:   slices.Clone(kv.entries[from:to]),
+			PrevTerm:  kv.termAt(from - 1),
+			Entries:   entries,
 			Commit:    kv.commit,
 		}
-		lastSent = time.Now()
 
 		kv.mu.Unlock() // never hold the lock during a network call
 		var reply AppendEntriesReply
 		failed = !kv.callPeer(peer, "KVServer.AppendEntries", args, &reply)
 		kv.mu.Lock()
 
-		if failed || !kv.leads(term) {
+		if failed || !kv.heardBack(peer, term, reply.Term, reply.Joining) {
 			continue
 		}
-		if reply.Term > term {
-			kv.stepDown(reply.Term, nobody)
-			return
-		}
-		kv.heardFrom[peer] = time.Now()
-		if reply.Joining != 0 {
-			kv.match[peer] = 0 // it may have lost what it confirmed before
-			if kv.joinFor[peer] != reply.Joining {
-				kv.joinFor[peer] = reply.Joining
-				kv.addEntry(ClientArgs{Op: opJoin, ClerkId: ClerkId(reply.Joining)})
-			}
-		}
-		switch {
-		case reply.Success:
-			kv.next[peer] = to
-			if reply.Joining == 0 {
-				kv.match[peer] = to - 1
-				kv.advanceCommit()
-			}
-		default:
+		if reply.Success {
+			kv.nowHas(peer, from+len(entries)-1, reply.Joining)
+		} else {
 			// its log differs from ours, so go back and try from earlier
 			kv.next[peer] = max(1, min(reply.RetryFrom, from-1))
 		}
+	}
+}
+
+// heardBack handles what every reply from a follower has in common. It
+// reports whether we still lead. The caller holds kv.mu.
+func (kv *KVServer) heardBack(peer, term, replyTerm int, joining uint64) bool {
+	if !kv.leads(term) {
+		return false
+	}
+	if replyTerm > term {
+		kv.stepDown(replyTerm, nobody)
+		return false
+	}
+	kv.heardFrom[peer] = time.Now()
+	if joining != 0 {
+		kv.match[peer] = 0 // it may have lost what it confirmed before
+		if kv.joinFor[peer] != joining {
+			kv.joinFor[peer] = joining
+			kv.addEntry(ClientArgs{Op: opJoin, Key: strconv.Itoa(peer), ClerkId: ClerkId(joining)})
+		}
+	}
+	return true
+}
+
+// nowHas records that a follower matches our log up to index. The caller holds kv.mu.
+func (kv *KVServer) nowHas(peer, index int, joining uint64) {
+	kv.next[peer] = index + 1
+	if joining == 0 {
+		kv.match[peer] = index
+		kv.advanceCommit()
 	}
 }
 
@@ -552,7 +599,7 @@ func (kv *KVServer) advanceCommit() {
 
 	// An older term's entry can be on a majority and still be replaced, so
 	// it only counts once an entry from our own term follows it.
-	if n > kv.commit && kv.entries[n].Term == kv.term {
+	if n > kv.commit && kv.termAt(n) == kv.term {
 		kv.commitTo(n)
 	}
 }
@@ -561,8 +608,9 @@ func (kv *KVServer) advanceCommit() {
 func (kv *KVServer) commitTo(n int) {
 	for kv.commit < n {
 		kv.commit++
-		kv.apply(kv.entries[kv.commit].Args)
+		kv.apply(kv.entriesFrom(kv.commit)[0].Args)
 	}
+	kv.trimLog()
 	kv.changed.Broadcast()
 }
 
@@ -618,33 +666,31 @@ func (kv *KVServer) RequestVote(args RequestVoteArgs, reply *RequestVoteReply) e
 func (kv *KVServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesReply) error {
 	kv.mu.Lock()
 	defer kv.mu.Unlock()
-	if kv.isDead() {
-		return errKilled
+	if err := kv.canFollow(); err != nil {
+		return err
 	}
-	if kv.joining != 0 && time.Since(kv.started) < joinWait {
-		return errNotReady
-	}
-	reply.Joining = kv.joining
-	if args.Term > kv.term {
-		kv.stepDown(args.Term, nobody)
-	}
-	reply.Term = kv.term
-	if args.Term < kv.term {
-		return nil // an old leader; our term in the reply makes it step down
-	}
-	kv.role = follower // a candidate that lost gives up here
-	kv.leader = args.Leader
-	kv.resetElectionTimer()
-
-	// The new entries only fit if our logs match just before them.
-	if args.PrevIndex >= len(kv.entries) {
-		reply.RetryFrom = len(kv.entries) // we are missing some
+	current := kv.follow(args.Term, args.Leader)
+	reply.Term, reply.Joining = kv.term, kv.joining
+	if !current {
 		return nil
 	}
-	if bad := kv.entries[args.PrevIndex].Term; bad != args.PrevTerm {
+
+	// Entries we trimmed are committed, so they match. Skip past them.
+	if skip := kv.base - args.PrevIndex; skip > 0 {
+		args.PrevIndex, args.PrevTerm = kv.base, kv.termAt(kv.base)
+		args.Entries = args.Entries[min(skip, len(args.Entries)):]
+	}
+
+	// The new entries only fit if our logs match just before them.
+	lastIndex, _ := kv.lastEntry()
+	if args.PrevIndex > lastIndex {
+		reply.RetryFrom = lastIndex + 1 // we are missing some
+		return nil
+	}
+	if bad := kv.termAt(args.PrevIndex); bad != args.PrevTerm {
 		// skip back over the whole term that does not match
 		i := args.PrevIndex
-		for i > 1 && kv.entries[i-1].Term == bad {
+		for i > kv.base+1 && kv.termAt(i-1) == bad {
 			i--
 		}
 		reply.RetryFrom = i
@@ -655,7 +701,7 @@ func (kv *KVServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesRe
 	// drop our entries when one of them really disagrees.
 	for i, e := range args.Entries {
 		index := args.PrevIndex + 1 + i
-		if index >= len(kv.entries) || kv.entries[index].Term != e.Term {
+		if index > lastIndex || kv.termAt(index) != e.Term {
 			kv.saveEntries(index, args.Entries[i:])
 			break
 		}
@@ -665,6 +711,225 @@ func (kv *KVServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesRe
 	// this message only proves that we match the leader up to its last entry
 	kv.commitTo(min(args.Commit, args.PrevIndex+len(args.Entries)))
 	reply.Joining = kv.joining // that may have completed our join
+	return nil
+}
+
+// canFollow reports why we cannot take messages from a leader, if so. The
+// caller holds kv.mu.
+func (kv *KVServer) canFollow() error {
+	if kv.isDead() {
+		return errKilled
+	}
+	if kv.joining != 0 && time.Since(kv.started) < joinWait {
+		return errNotReady
+	}
+	return nil
+}
+
+// follow accepts a message from the leader of a term. It returns false if
+// that leader is an old one; our term in the reply then makes it step down.
+// The caller holds kv.mu.
+func (kv *KVServer) follow(term, from int) bool {
+	if term < kv.term {
+		return false
+	}
+	if term > kv.term {
+		kv.stepDown(term, nobody)
+	}
+	kv.role = follower // a candidate that lost gives up here
+	kv.leader = from
+	kv.resetElectionTimer()
+	return true
+}
+
+/*
+Snapshots.
+
+The log would grow forever, so once in a while a server saves everything the
+log has produced so far, and trims the log. A follower that needs entries we
+already trimmed gets the snapshot instead.
+*/
+
+// Snapshot is the result of applying every entry up to and including Index.
+type Snapshot struct {
+	Index  int
+	Term   int
+	Data   map[string]string
+	Dedup  map[ClerkId]lastRequest // without it, a retry could be applied twice
+	Joined map[string]uint64
+}
+
+// These only change in tests.
+var (
+	// Trim once the log has grown by this many bytes, or by the size of the
+	// snapshot if that is more, so big snapshots are written less often.
+	trimAfter = 256 << 10
+	// Keep this many entries, so a follower that is only a little behind
+	// does not need the whole snapshot.
+	keepEntries = 100
+)
+
+const snapshotPiece = 256 << 10 // bytes to send at a time
+
+// takeSnapshot describes our state right now. It shares our maps, so use it
+// before letting go of the lock. The caller holds kv.mu.
+func (kv *KVServer) takeSnapshot() *Snapshot {
+	return &Snapshot{Index: kv.commit, Term: kv.termAt(kv.commit), Data: kv.data, Dedup: kv.dedup, Joined: kv.joined}
+}
+
+// useSnapshot replaces our state. The caller holds kv.mu.
+func (kv *KVServer) useSnapshot(snap *Snapshot) {
+	kv.commit = snap.Index
+	kv.data, kv.dedup, kv.joined = snap.Data, snap.Dedup, snap.Joined
+	// gob does not send empty maps
+	if kv.data == nil {
+		kv.data = map[string]string{}
+	}
+	if kv.dedup == nil {
+		kv.dedup = map[ClerkId]lastRequest{}
+	}
+	if kv.joined == nil {
+		kv.joined = map[string]uint64{}
+	}
+}
+
+// trimLog drops old entries if the log has grown enough. The caller holds kv.mu.
+func (kv *KVServer) trimLog() {
+	if kv.logGrown < max(trimAfter, kv.snapshotSize) {
+		return
+	}
+	base := max(kv.base, kv.commit-keepEntries)
+	kv.rewriteLog(base, kv.termAt(base), kv.entriesFrom(base)[1:])
+}
+
+// rewriteLog replaces the log file with a snapshot of our state and the
+// entries after base. It happens all at once, so a crash leaves either the
+// old file or the new one, and both are complete. The caller holds kv.mu.
+func (kv *KVServer) rewriteLog(base, baseTerm int, entries []Entry) {
+	record, err := encodeRecord(logRecord{Snapshot: kv.takeSnapshot(), PrevTerm: baseTerm, First: base + 1, Entries: entries})
+	if err == nil {
+		err = replaceFile(kv.logPath(), record)
+	}
+	var file *os.File
+	if err == nil {
+		file, err = os.OpenFile(kv.logPath(), os.O_RDWR|os.O_APPEND, 0o644)
+	}
+	if err != nil {
+		panic(fmt.Sprintf("cannot trim log: %v", err))
+	}
+	kv.log.Close()
+	kv.log = file
+	kv.logGrown, kv.snapshotSize = 0, len(record)
+
+	// a new slice, so the memory of the old entries is freed
+	kv.entries = append([]Entry{{Term: baseTerm}}, entries...)
+	kv.base = base
+}
+
+type InstallSnapshotArgs struct {
+	Term   int
+	Leader int
+	Index  int    // the last entry the snapshot includes
+	Offset int    // where this piece goes
+	Piece  []byte // part of an encoded logRecord
+	Last   bool
+}
+
+type InstallSnapshotReply struct {
+	Term      int
+	Installed bool // the follower has everything up to Index
+	Restart   bool // the pieces do not fit together, so start over
+	Joining   uint64
+}
+
+// sendSnapshot brings a follower up to our commit index. It goes in pieces,
+// because each one also counts as a heartbeat: one long message would make
+// the follower think we died. The caller holds kv.mu.
+func (kv *KVServer) sendSnapshot(peer, term int) bool {
+	index := kv.commit
+	record, err := encodeRecord(logRecord{Snapshot: kv.takeSnapshot()})
+	if err != nil {
+		panic(fmt.Sprintf("cannot encode snapshot: %v", err))
+	}
+	for offset := 0; offset < len(record); offset += snapshotPiece {
+		end := min(offset+snapshotPiece, len(record))
+		args := InstallSnapshotArgs{
+			Term:   term,
+			Leader: kv.me,
+			Index:  index,
+			Offset: offset,
+			Piece:  record[offset:end],
+			Last:   end == len(record),
+		}
+		kv.mu.Unlock()
+		var reply InstallSnapshotReply
+		ok := kv.callPeer(peer, "KVServer.InstallSnapshot", args, &reply)
+		kv.mu.Lock()
+		if !ok || !kv.heardBack(peer, term, reply.Term, reply.Joining) || reply.Restart {
+			return false
+		}
+		if reply.Installed {
+			kv.nowHas(peer, index, reply.Joining)
+			return true
+		}
+	}
+	return false
+}
+
+// InstallSnapshot is called by the leader when we are too far behind.
+func (kv *KVServer) InstallSnapshot(args InstallSnapshotArgs, reply *InstallSnapshotReply) error {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	if err := kv.canFollow(); err != nil {
+		return err
+	}
+	current := kv.follow(args.Term, args.Leader)
+	reply.Term, reply.Joining = kv.term, kv.joining
+	if !current {
+		return nil
+	}
+	if args.Index <= kv.commit {
+		reply.Installed = true // never go back to an older state
+		return nil
+	}
+
+	if args.Offset == 0 {
+		kv.incoming = nil
+	}
+	if args.Offset != len(kv.incoming) {
+		reply.Restart = true
+		return nil
+	}
+	kv.incoming = append(kv.incoming, args.Piece...)
+	if !args.Last {
+		return nil
+	}
+	record, size, err := decodeRecord(kv.incoming)
+	complete := err == nil && size == len(kv.incoming) && record.Snapshot != nil
+	kv.incoming = nil
+	if !complete {
+		reply.Restart = true // pieces of two different snapshots
+		return nil
+	}
+
+	// Keep our entries after the snapshot only if our log agrees with it.
+	snap := record.Snapshot
+	var after []Entry
+	if lastIndex, _ := kv.lastEntry(); snap.Index <= lastIndex && kv.termAt(snap.Index) == snap.Term {
+		after = kv.entriesFrom(snap.Index + 1)
+	}
+	kv.useSnapshot(snap)
+	kv.entries = append([]Entry{{Term: snap.Term}}, after...)
+	kv.base = snap.Index
+	kv.rewriteLog(kv.base, snap.Term, kv.entries[1:])
+
+	// The entry that completes our join may be inside the snapshot.
+	if kv.joining != 0 && kv.joined[strconv.Itoa(kv.me)] == kv.joining {
+		kv.finishJoin(kv.leader)
+	}
+	kv.resetElectionTimer() // saving may have taken a while
+	kv.changed.Broadcast()
+	reply.Installed, reply.Joining = true, kv.joining
 	return nil
 }
 
@@ -787,11 +1052,15 @@ The log file is a list of records. Each one is saved with a single sync:
 	n bytes  a logRecord, encoded with gob
 
 Records are only ever added at the end. To replace entries, we add a record
-whose First is an index we already have.
+whose First is an index we already have. Trimming the log writes a new file
+that starts with a snapshot.
 */
 type logRecord struct {
 	First   int // the index of the first entry here
 	Entries []Entry
+
+	Snapshot *Snapshot // only in the first record, if the log was trimmed
+	PrevTerm int       // with a snapshot: the term of the entry before First
 }
 
 const recordHeader = 8
@@ -827,7 +1096,31 @@ func (kv *KVServer) saveEntries(first int, entries []Entry) {
 		// confirming a write that might be lost.
 		panic(fmt.Sprintf("cannot save to log: %v", err))
 	}
-	kv.entries = append(kv.entries[:first], entries...)
+	kv.entries = append(kv.entries[:first-kv.base], entries...)
+	kv.logGrown += len(record)
+}
+
+var (
+	errUnfinished = errors.New("record is not complete")
+	errDamaged    = errors.New("record is damaged")
+)
+
+// decodeRecord reads the record at the start of b, and returns its size.
+func decodeRecord(b []byte) (r logRecord, size int, err error) {
+	if len(b) < recordHeader {
+		return r, 0, errUnfinished
+	}
+	length := int(binary.LittleEndian.Uint32(b))
+	if length == 0 || length > len(b)-recordHeader {
+		return r, 0, errUnfinished
+	}
+	size = recordHeader + length
+	data := b[recordHeader:size]
+	if crc32.ChecksumIEEE(data) != binary.LittleEndian.Uint32(b[4:]) {
+		return r, size, errDamaged
+	}
+	err = gob.NewDecoder(bytes.NewReader(data)).Decode(&r)
+	return r, size, err
 }
 
 // openLog opens the log file and loads every entry in it.
@@ -859,37 +1152,39 @@ func (kv *KVServer) openLog() error {
 }
 
 // replay loads every complete record and returns where the last one ends.
-// It does not apply them: only a leader can tell which ones are committed.
+// Entries after the snapshot are not applied yet: only a leader can tell
+// which ones are committed.
 func (kv *KVServer) replay(file *os.File) (int64, error) {
 	all, err := io.ReadAll(file)
 	if err != nil {
 		return 0, err
 	}
 	pos := 0
-	for len(all)-pos >= recordHeader {
-		length := int(binary.LittleEndian.Uint32(all[pos:]))
-		checksum := binary.LittleEndian.Uint32(all[pos+4:])
-		start := pos + recordHeader
-		if length == 0 || length > len(all)-start {
-			break // the crash came before this record was fully written
+	for pos < len(all) {
+		r, size, err := decodeRecord(all[pos:])
+		if err == errUnfinished || (err == errDamaged && pos+size == len(all)) {
+			break // the crash came before this last record was fully written
 		}
-		data := all[start : start+length]
-		if crc32.ChecksumIEEE(data) != checksum {
-			if start+length == len(all) {
-				break // the last record, so also a half-finished write
-			}
+		if err != nil {
 			// More records follow, so this one was finished and confirmed.
-			return 0, fmt.Errorf("log is damaged at byte %d", pos)
+			return 0, fmt.Errorf("log at byte %d: %w", pos, err)
 		}
-		var r logRecord
-		if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&r); err != nil {
-			return 0, fmt.Errorf("cannot decode the record at byte %d: %w", pos, err)
+		if r.Snapshot != nil {
+			if pos != 0 || r.First-1 > r.Snapshot.Index {
+				return 0, fmt.Errorf("unexpected snapshot at byte %d", pos)
+			}
+			kv.useSnapshot(r.Snapshot)
+			kv.base = r.First - 1
+			kv.entries = []Entry{{Term: r.PrevTerm}}
+			kv.snapshotSize = size
+		} else {
+			if lastIndex, _ := kv.lastEntry(); r.First <= kv.commit || r.First > lastIndex+1 {
+				return 0, fmt.Errorf("the record at byte %d does not follow the ones before it", pos)
+			}
+			kv.logGrown += size
 		}
-		if r.First < 1 || r.First > len(kv.entries) {
-			return 0, fmt.Errorf("the record at byte %d does not follow the ones before it", pos)
-		}
-		kv.entries = append(kv.entries[:r.First], r.Entries...)
-		pos = start + length
+		kv.entries = append(kv.entries[:r.First-kv.base], r.Entries...)
+		pos += size
 	}
 	return int64(pos), nil
 }
@@ -960,6 +1255,7 @@ func (kv *KVServer) apply(args ClientArgs) {
 		return // a new leader's empty entry
 	}
 	if args.Op == opJoin {
+		kv.joined[args.Key] = uint64(args.ClerkId)
 		if kv.joining != 0 && kv.joining == uint64(args.ClerkId) {
 			kv.finishJoin(kv.leader)
 		}

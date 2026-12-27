@@ -14,13 +14,29 @@ is your design.
 package main
 
 import (
+	"bytes"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/gob"
 	"flag"
 	"fmt"
+	"hash/crc32"
+	"io"
+	"net"
 	"net/rpc"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
+
+// lastRequest is the newest request handled for one clerk.
+type lastRequest struct {
+	Seq   Seq
+	Reply ClientReply
+}
 
 /*
 KVServer is one server in the cluster. peers is the full list of
@@ -42,7 +58,9 @@ type KVServer struct {
 
 	/* Add your state here: the map, the dedup table, your log or
 	   any other ordering structure, timers, goroutines. */
-	data map[string]string
+	data  map[string]string
+	dedup map[ClerkId]lastRequest
+	log   *os.File // every write we have accepted, oldest first
 }
 
 /*
@@ -51,12 +69,124 @@ there is saved state. Return promptly; put long running work in
 goroutines spawned here.
 */
 func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
-	return &KVServer{
+	kv := &KVServer{
 		peers:   peers,
 		me:      me,
 		dataDir: dataDir,
 		data:    map[string]string{},
+		dedup:   map[ClerkId]lastRequest{},
 	}
+	if err := kv.openLog(); err != nil {
+		panic(fmt.Sprintf("cannot load data from %s: %v", dataDir, err))
+	}
+	return kv
+}
+
+/*
+The log file is a list of records, one per write:
+
+	4 bytes  length of the data
+	4 bytes  checksum of the data
+	n bytes  the ClientArgs, encoded with gob
+*/
+const recordHeader = 8
+
+// encodeRecord turns one write into the bytes we store for it.
+func encodeRecord(args ClientArgs) ([]byte, error) {
+	var data bytes.Buffer
+	if err := gob.NewEncoder(&data).Encode(args); err != nil {
+		return nil, err
+	}
+	record := make([]byte, recordHeader, recordHeader+data.Len())
+	binary.LittleEndian.PutUint32(record[0:], uint32(data.Len()))
+	binary.LittleEndian.PutUint32(record[4:], crc32.ChecksumIEEE(data.Bytes()))
+	return append(record, data.Bytes()...), nil
+}
+
+// writeLog returns only once the write is safely on disk.
+func (kv *KVServer) writeLog(args ClientArgs) {
+	record, err := encodeRecord(args)
+	if err == nil {
+		_, err = kv.log.Write(record)
+	}
+	if err == nil {
+		err = kv.log.Sync()
+	}
+	if err != nil {
+		// We no longer know what is on disk, so stop instead of
+		// confirming a write that might be lost.
+		panic(fmt.Sprintf("cannot save to log: %v", err))
+	}
+}
+
+// openLog opens the log file and replays every write in it.
+func (kv *KVServer) openLog() error {
+	if err := os.MkdirAll(kv.dataDir, 0o755); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(filepath.Join(kv.dataDir, "kv.log"), os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	size, err := kv.replay(file)
+	if err == nil {
+		// cut off a half-written record, so new ones follow the last good one
+		err = file.Truncate(size)
+	}
+	if err == nil {
+		err = file.Sync()
+	}
+	if err == nil {
+		err = syncDir(kv.dataDir)
+	}
+	if err != nil {
+		file.Close()
+		return err
+	}
+	kv.log = file
+	return nil
+}
+
+// replay applies every complete record and returns where the last one ends.
+func (kv *KVServer) replay(file *os.File) (int64, error) {
+	all, err := io.ReadAll(file)
+	if err != nil {
+		return 0, err
+	}
+	pos := 0
+	for len(all)-pos >= recordHeader {
+		length := int(binary.LittleEndian.Uint32(all[pos:]))
+		checksum := binary.LittleEndian.Uint32(all[pos+4:])
+		start := pos + recordHeader
+		if length == 0 || length > len(all)-start {
+			break // the crash came before this record was fully written
+		}
+		data := all[start : start+length]
+		if crc32.ChecksumIEEE(data) != checksum {
+			if start+length == len(all) {
+				break // the last record, so also a half-finished write
+			}
+			// More records follow, so this one was finished and confirmed.
+			return 0, fmt.Errorf("log is damaged at byte %d", pos)
+		}
+		var args ClientArgs
+		if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&args); err != nil {
+			return 0, fmt.Errorf("cannot decode the record at byte %d: %w", pos, err)
+		}
+		kv.apply(args)
+		pos = start + length
+	}
+	return int64(pos), nil
+}
+
+// syncDir makes sure a newly created file is still listed after a crash.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 /*
@@ -67,12 +197,38 @@ are required: a retried request with the same key returns the same
 reply as the first time.
 */
 func (kv *KVServer) ClientRequest(args ClientArgs, reply *ClientReply) error {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+
+	if kv.isDead() {
+		reply.Err = ErrShutdown
+		return nil
+	}
+
+	// a repeat gets the saved reply and changes nothing
+	last, ok := kv.dedup[args.ClerkId]
+	if ok && args.Seq <= last.Seq {
+		*reply = last.Reply
+		return nil
+	}
+
+	// save it before doing it; a Get changes nothing, so it is not saved
+	if args.Op != OpGet {
+		kv.writeLog(args)
+	}
+	*reply = kv.apply(args)
+	return nil
+}
+
+// apply does one operation and remembers the reply. Live requests and
+// startup replay both use it, so a restart rebuilds exactly the same state.
+func (kv *KVServer) apply(args ClientArgs) ClientReply {
+	reply := ClientReply{Err: OK}
 	switch args.Op {
 	case OpGet:
 		value, ok := kv.data[args.Key]
 		if !ok {
 			reply.Err = ErrNoKey
-			return nil
 		}
 		reply.Value = value
 	case OpPut:
@@ -82,8 +238,8 @@ func (kv *KVServer) ClientRequest(args ClientArgs, reply *ClientReply) error {
 		kv.data[args.Key] = old + args.Value
 		reply.Value = old
 	}
-	reply.Err = OK
-	return nil
+	kv.dedup[args.ClerkId] = lastRequest{Seq: args.Seq, Reply: reply}
+	return reply
 }
 
 /*
@@ -93,6 +249,11 @@ Kill.
 */
 func (kv *KVServer) Kill() {
 	atomic.StoreInt32(&kv.dead, 1)
+
+	// the lock lets a request that is still saving finish first
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	kv.log.Close()
 }
 
 func (kv *KVServer) isDead() bool {
@@ -114,6 +275,8 @@ type Clerk struct {
 	seq     uint64
 
 	/* Add your state here. */
+	current int           // index of the server to try first
+	conns   []*rpc.Client // one per server, nil when not connected
 }
 
 /*
@@ -123,8 +286,65 @@ value from crypto/rand is the usual answer. A per process counter
 alone is not enough; see the P2 Piazza thread.
 */
 func MakeClerk(servers []string) *Clerk {
-	ck := &Clerk{servers: servers}
-	return ck
+	var id [8]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		panic(err)
+	}
+	return &Clerk{
+		servers: servers,
+		id:      ClerkId(binary.BigEndian.Uint64(id[:])),
+		conns:   make([]*rpc.Client, len(servers)),
+	}
+}
+
+// send makes one attempt at one server. It returns false if no usable
+// reply came back, which does not tell us whether the server did the work.
+func (ck *Clerk) send(server int, args ClientArgs) (ClientReply, bool) {
+	const timeout = time.Second
+
+	if ck.conns[server] == nil {
+		conn, err := net.DialTimeout("tcp", ck.servers[server], timeout)
+		if err != nil {
+			return ClientReply{}, false
+		}
+		ck.conns[server] = rpc.NewClient(conn)
+	}
+
+	var reply ClientReply
+	call := ck.conns[server].Go("KVServer.ClientRequest", args, &reply, nil)
+	select {
+	case <-call.Done:
+		if call.Error == nil && reply.Err != ErrShutdown {
+			return reply, true
+		}
+	case <-time.After(timeout):
+	}
+
+	// something went wrong, so connect again next time
+	ck.conns[server].Close()
+	ck.conns[server] = nil
+	return ClientReply{}, false
+}
+
+// do sends one operation, trying each server in turn until one answers.
+func (ck *Clerk) do(op, key, value string) string {
+	// One operation at a time: the server only remembers our newest Seq,
+	// so requests must not overtake each other.
+	ck.mu.Lock()
+	defer ck.mu.Unlock()
+
+	// every retry below reuses this Seq
+	args := ClientArgs{Op: op, Key: key, Value: value, ClerkId: ck.id, Seq: ck.nextSeq()}
+	for {
+		for range ck.servers {
+			reply, ok := ck.send(ck.current, args)
+			if ok && (reply.Err == OK || reply.Err == ErrNoKey) {
+				return reply.Value
+			}
+			ck.current = (ck.current + 1) % len(ck.servers)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 /*
@@ -141,12 +361,12 @@ retrying through timeouts and leader changes. Must be linearizable
 with respect to Puts and Appends.
 */
 func (ck *Clerk) Get(key string) string {
-	panic("not implemented yet")
+	return ck.do(OpGet, key, "")
 }
 
 /* Put overwrites the value for key. */
 func (ck *Clerk) Put(key, value string) {
-	panic("not implemented yet")
+	ck.do(OpPut, key, value)
 }
 
 /*
@@ -156,7 +376,7 @@ retried Append must return the same prior value the first attempt
 returned.
 */
 func (ck *Clerk) Append(key, value string) string {
-	panic("not implemented yet")
+	return ck.do(OpAppend, key, value)
 }
 
 func main() {
@@ -205,10 +425,28 @@ func die(msg string) {
 
 /* net.Listen on tcp addr, loop over rpc.Accept. */
 func serveForever(addr string) {
-	panic("not implemented yet")
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		die("cannot listen on " + addr + ": " + err.Error())
+	}
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		go rpc.ServeConn(conn)
+	}
 }
 
 /* Split a comma separated string, trim whitespace. */
 func splitCSV(s string) []string {
-	panic("not implemented yet")
+	var parts []string
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			parts = append(parts, part)
+		}
+	}
+	return parts
 }

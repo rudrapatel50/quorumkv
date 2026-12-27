@@ -584,6 +584,14 @@ func (g *gate) RequestVote(args RequestVoteArgs, reply *RequestVoteReply) error 
 	return g.answered(kv.RequestVote(args, reply))
 }
 
+func (g *gate) Status(args StatusArgs, reply *StatusReply) error {
+	kv, err := g.server()
+	if err != nil {
+		return err
+	}
+	return g.answered(kv.Status(args, reply))
+}
+
 func (g *gate) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesReply) error {
 	kv, err := g.server()
 	if err != nil {
@@ -600,11 +608,23 @@ func (g *gate) ClientRequest(args ClientArgs, reply *ClientReply) error {
 	return kv.ClientRequest(args, reply)
 }
 
+// newCluster starts n servers and waits until all of them may vote.
 func newCluster(t *testing.T, n int) *cluster {
+	t.Helper()
+	c := startCluster(t, n)
+	c.waitJoined(c.others()...)
+	return c
+}
+
+// startCluster starts n servers on empty disks. Those in cut start cut off.
+func startCluster(t *testing.T, n int, cut ...int) *cluster {
 	t.Helper()
 	c := &cluster{t: t, kvs: make([]*KVServer, n), cut: make([]bool, n)}
 	c.mu.Lock() // the gates wait until every server exists
 	defer c.mu.Unlock()
+	for _, i := range cut {
+		c.cut[i] = true
+	}
 	for i := range n {
 		c.addr = append(c.addr, make([]string, n))
 		for j := range n {
@@ -620,6 +640,48 @@ func newCluster(t *testing.T, n int) *cluster {
 		}
 	})
 	return c
+}
+
+func (c *cluster) isJoining(i int) bool {
+	kv := c.server(i)
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	return kv.joining != 0
+}
+
+func (c *cluster) waitJoined(servers ...int) {
+	c.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for slices.ContainsFunc(servers, c.isJoining) {
+		if time.Now().After(deadline) {
+			c.t.Fatalf("servers %v did not all join within 10 seconds", servers)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// memberDir is a data directory of a server that has already joined.
+func memberDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, data := range map[string]string{"kv.log": "", "vote": "0 -1\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// loneServer is one member of a cluster of three whose other servers cannot
+// be reached, so that a test can play their part.
+func loneServer(t *testing.T) *KVServer {
+	t.Helper()
+	off := listen(t)
+	off.Close()
+	addr := off.Addr().String()
+	kv := MakeKVServer([]string{addr, addr, addr}, 0, memberDir(t))
+	t.Cleanup(kv.Kill)
+	return kv
 }
 
 func (c *cluster) server(i int) *KVServer {
@@ -757,7 +819,7 @@ func askVote(t *testing.T, kv *KVServer, term, candidate int) bool {
 }
 
 func TestStep5OneVotePerTerm(t *testing.T) {
-	kv := newCluster(t, 3).server(0)
+	kv := loneServer(t)
 	if !askVote(t, kv, 100, 1) {
 		t.Fatal("refused the first candidate of a new term")
 	}
@@ -854,7 +916,7 @@ func TestStep5Chaos(t *testing.T) {
 // An old leader's late heartbeat must not be obeyed, and the reply must tell
 // it about the newer term.
 func TestStep5OldHeartbeat(t *testing.T) {
-	kv := newCluster(t, 3).server(0)
+	kv := loneServer(t)
 	var reply AppendEntriesReply
 	kv.AppendEntries(AppendEntriesArgs{Term: 100, Leader: 1}, &reply)
 	kv.AppendEntries(AppendEntriesArgs{Term: 99, Leader: 2}, &reply)
@@ -902,7 +964,7 @@ func TestStep5LateVotes(t *testing.T) {
 		return RequestVoteReply{Term: args.Term, Granted: true}
 	}
 	addr := serve(t, fake)
-	kv := MakeKVServer([]string{"unused", addr, addr}, 0, t.TempDir())
+	kv := MakeKVServer([]string{"unused", addr, addr}, 0, memberDir(t))
 	t.Cleanup(kv.Kill)
 	servers <- kv
 	<-asked
@@ -930,7 +992,7 @@ func TestStep5LeaderStepsDown(t *testing.T) {
 		},
 	}
 	addr := serve(t, fake)
-	kv := MakeKVServer([]string{"unused", addr, addr}, 0, t.TempDir())
+	kv := MakeKVServer([]string{"unused", addr, addr}, 0, memberDir(t))
 	t.Cleanup(kv.Kill)
 	for range 400 {
 		kv.mu.Lock()
@@ -1030,14 +1092,14 @@ func TestStep6LonelyLeader(t *testing.T) {
 	ck.Put("x", "before")
 	old, _ := c.waitLeader(0, 1, 2)
 	c.setCut(old, true)
-	if got := send(t, c.server(old), 50, 1, OpPut, "x", "lonely"); got.Err != ErrTimeout {
+	if got := send(t, c.server(old), 50, 1, OpPut, "x", "lonely"); got.Err != ErrTimeout && got.Err != ErrWrongLeader {
 		t.Fatalf("a leader without a majority replied %+v to a Put", got)
 	}
 	next, _ := c.waitLeader(c.others(old)...)
 	if got := send(t, c.server(next), 51, 1, OpPut, "x", "after"); got.Err != OK {
 		t.Fatalf("the new leader replied %+v to a Put", got)
 	}
-	if got := send(t, c.server(old), 52, 1, OpGet, "x", ""); got.Err != ErrTimeout {
+	if got := send(t, c.server(old), 52, 1, OpGet, "x", ""); got.Err != ErrTimeout && got.Err != ErrWrongLeader {
 		t.Fatalf("a leader without a majority replied %+v to a Get", got)
 	}
 	c.setCut(old, false)
@@ -1111,7 +1173,7 @@ func TestStep6ThousandWrites(t *testing.T) {
 
 // A server must not vote for a candidate that is missing its entries.
 func TestStep6VoteNeedsFullLog(t *testing.T) {
-	kv := newCluster(t, 3).server(0)
+	kv := loneServer(t)
 	give(t, kv, 100, 0, 0, 0, entry(99, "a"), entry(100, "b"))
 	for i, tc := range []struct {
 		lastIndex, lastTerm int
@@ -1165,7 +1227,7 @@ func wantLog(t *testing.T, kv *KVServer, keys ...string) {
 
 func TestStep6LogRepair(t *testing.T) {
 	// each step uses a much newer term, so no election can get in the way
-	kv := newCluster(t, 3).server(0)
+	kv := loneServer(t)
 	a, b, d := entry(100, "a"), entry(100, "b"), entry(100, "d")
 	give(t, kv, 100, 0, 0, 0, a, b, d)
 
@@ -1191,7 +1253,7 @@ func TestStep6LogRepair(t *testing.T) {
 
 // The leader may have committed further than this message proves we match.
 func TestStep6CommitOnlyWhatMatches(t *testing.T) {
-	kv := newCluster(t, 3).server(0)
+	kv := loneServer(t)
 	give(t, kv, 100, 0, 0, 0, entry(100, "a"), entry(100, "b"))
 	give(t, kv, 200, 1, 100, 2) // only covers entry 1; our entry 2 may be wrong
 	kv.mu.Lock()
@@ -1203,7 +1265,7 @@ func TestStep6CommitOnlyWhatMatches(t *testing.T) {
 
 // A retry can end up in the log twice. The second copy must do nothing.
 func TestStep6DuplicateInLog(t *testing.T) {
-	kv := newCluster(t, 3).server(0)
+	kv := loneServer(t)
 	e := Entry{Term: 100, Args: ClientArgs{Op: OpAppend, Key: "x", Value: "a", ClerkId: 1, Seq: 1}}
 	give(t, kv, 100, 0, 0, 2, e, e)
 	kv.mu.Lock()
@@ -1214,7 +1276,7 @@ func TestStep6DuplicateInLog(t *testing.T) {
 // Section 5.4.2 of the Raft paper: an entry from an older term is not safe
 // just because a majority has it. It commits along with one from our own term.
 func TestStep6OldTermIsNotCommitted(t *testing.T) {
-	kv := newCluster(t, 3).server(0)
+	kv := loneServer(t)
 	kv.mu.Lock()
 	defer kv.mu.Unlock()
 	kv.term, kv.role, kv.commit = 1000, leader, 0
@@ -1279,7 +1341,9 @@ type event struct {
 // only grows, that comes down to two rules:
 //  1. every result is a prefix of the final value
 //  2. if one operation ended before another began, the later one saw it
-func TestStep6Chaos(t *testing.T) {
+func TestStep6Chaos(t *testing.T) { chaos(t, false) }
+
+func chaos(t *testing.T, wipe bool) {
 	const n, clerks, rounds = 5, 4, 5
 	c := newCluster(t, n)
 	c.waitLeader(c.others()...)
@@ -1336,6 +1400,9 @@ func TestStep6Chaos(t *testing.T) {
 				c.setCut(i, true)
 			}
 		}
+		if wipe { // one of them also loses its disk
+			c.wipe(bad[rand.IntN(len(bad))])
+		}
 		time.Sleep(900 * time.Millisecond)
 		for _, i := range bad {
 			c.setCut(i, false)
@@ -1343,6 +1410,7 @@ func TestStep6Chaos(t *testing.T) {
 				c.restart(i)
 			}
 		}
+		c.waitJoined(c.others()...) // never wipe two at once
 	}
 	stop.Store(true)
 	wg.Wait()
@@ -1371,3 +1439,204 @@ func TestStep6Chaos(t *testing.T) {
 	}
 	t.Logf("%d operations, all linearizable", len(events))
 }
+
+/*
+Step 7: failures. A server that lost its disk must catch up before it may
+vote, and a leader that lost its majority must stop leading.
+*/
+
+// wipe replaces a server with one that starts on an empty disk.
+func (c *cluster) wipe(i int) {
+	old := c.server(i)
+	old.Kill()
+	next := MakeKVServer(old.peers, old.me, c.t.TempDir())
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.kvs[i] = next
+}
+
+// The rejoined server must be a real member: able to replace another one.
+func TestStep7WipedServerRejoins(t *testing.T) {
+	c := newCluster(t, 3)
+	ck := MakeClerk(c.clerkAddrs())
+	ck.Put("x", "7")
+	l, _ := c.waitLeader(0, 1, 2)
+	wiped := c.others(l)[0]
+	c.wipe(wiped)
+	c.waitJoined(wiped)
+	mustHold(t, c.waitSame(0, 1, 2), "x", "7")
+
+	c.server(l).Kill()
+	if old := ck.Append("x", "42"); old != "7" {
+		t.Fatalf("Append returned %q, want %q", old, "7")
+	}
+}
+
+// The dangerous case. x is on servers A and B only. A crashes, and B loses
+// its disk. Server C never saw x. If B voted for C, x would be gone.
+func TestStep7WipedServerDoesNotVote(t *testing.T) {
+	c := newCluster(t, 3)
+	a, _ := c.waitLeader(0, 1, 2)
+	b, behind := c.others(a)[0], c.others(a)[1]
+	c.setCut(behind, true)
+	if got := send(t, c.server(a), 1, 1, OpPut, "x", "7"); got.Err != OK {
+		t.Fatalf("Put got %+v", got)
+	}
+	c.server(a).Kill()
+	c.wipe(b)
+	c.setCut(behind, false)
+	for range 200 {
+		for _, i := range []int{b, behind} {
+			if _, r, _, _ := c.state(i); r == leader {
+				t.Fatal("elected a leader that is missing a confirmed write")
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	c.restart(a)
+	if got := MakeClerk(c.clerkAddrs()).Get("x"); got != "7" {
+		t.Fatalf("Get = %q, want %q", got, "7")
+	}
+	c.waitJoined(b)
+	mustHold(t, c.waitSame(0, 1, 2), "x", "7")
+}
+
+// joiningServer is alone, on an empty disk, and past its first short wait.
+func joiningServer(t *testing.T) *KVServer {
+	t.Helper()
+	off := listen(t)
+	off.Close()
+	addr := off.Addr().String()
+	kv := MakeKVServer([]string{addr, addr, addr}, 0, t.TempDir())
+	t.Cleanup(kv.Kill)
+	time.Sleep(joinWait + 10*time.Millisecond)
+	return kv
+}
+
+func joinNumber(kv *KVServer) uint64 {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	return kv.joining
+}
+
+func TestStep7JoinNeedsProof(t *testing.T) {
+	kv := joiningServer(t)
+	if askVote(t, kv, 100, 1) {
+		t.Fatal("voted with an empty disk")
+	}
+
+	// Being sent committed entries proves nothing: the leader may be an old one.
+	if r := give(t, kv, 100, 0, 0, 1, entry(100, "a")); !r.Success || r.Joining == 0 {
+		t.Fatalf("got %+v, want success but still joining", r)
+	}
+
+	// A crash halfway must not make it look like a normal member, and an
+	// entry for the join it was doing before the crash does not count.
+	oldNumber := joinNumber(kv)
+	kv = restart(t, kv)
+	time.Sleep(joinWait + 10*time.Millisecond)
+	if joinNumber(kv) == 0 || askVote(t, kv, 200, 1) {
+		t.Fatal("forgot that it was still joining after a restart")
+	}
+	join := func(number uint64) Entry {
+		return Entry{Term: 100, Args: ClientArgs{Op: opJoin, ClerkId: ClerkId(number)}}
+	}
+	if r := give(t, kv, 100, 1, 100, 2, join(oldNumber)); r.Joining == 0 {
+		t.Fatal("joined using the entry of an earlier join")
+	}
+
+	// Its own entry counts, but only once that is committed.
+	number := joinNumber(kv)
+	if r := give(t, kv, 100, 2, 100, 2, join(number)); r.Joining == 0 {
+		t.Fatal("joined before its entry was committed")
+	}
+	if r := give(t, kv, 100, 3, 100, 3); !r.Success || r.Joining != 0 {
+		t.Fatalf("got %+v, want a finished join", r)
+	}
+	var reply RequestVoteReply
+	kv.RequestVote(RequestVoteArgs{Term: 100, Candidate: 2, LastIndex: 9, LastTerm: 100}, &reply)
+	if reply.Granted {
+		t.Fatal("voted in a term where it may have voted before")
+	}
+	kv.RequestVote(RequestVoteArgs{Term: 1000, Candidate: 2, LastIndex: 9, LastTerm: 100}, &reply)
+	if !reply.Granted {
+		t.Fatal("cannot vote even after joining")
+	}
+}
+
+// Copies on a joining server do not count toward a majority.
+func TestStep7JoiningCopiesDoNotCount(t *testing.T) {
+	good := &fakePeer{ // votes, but its copies do not count
+		vote: func(args RequestVoteArgs) RequestVoteReply {
+			return RequestVoteReply{Term: args.Term, Granted: true}
+		},
+		heartbeat: func(args AppendEntriesArgs) AppendEntriesReply {
+			return AppendEntriesReply{Term: args.Term, Success: true, Joining: 5}
+		},
+	}
+	addr := serve(t, good)
+	kv := MakeKVServer([]string{"unused", addr, addr}, 0, memberDir(t))
+	t.Cleanup(kv.Kill)
+	for range 1000 {
+		if kv.mu.Lock(); kv.role == leader {
+			kv.mu.Unlock()
+			break
+		}
+		kv.mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := send(t, kv, 1, 1, OpPut, "x", "7"); got.Err != ErrTimeout {
+		t.Fatalf("got %+v, want a timeout", got)
+	}
+}
+
+// Two empty servers out of three cannot know whether the third has data.
+func TestStep7NewClusterNeedsEveryone(t *testing.T) {
+	c := startCluster(t, 3, 2)
+	for range 100 {
+		for i := range 3 {
+			if !c.isJoining(i) {
+				t.Fatalf("server %d joined without hearing from everyone", i)
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	c.setCut(2, false)
+	c.waitLeader(0, 1, 2)
+}
+
+func TestStep7LogFileMissing(t *testing.T) {
+	kv := loneServer(t)
+	kv.Kill()
+	if err := os.Remove(kv.logPath()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if recover() == nil {
+			t.Fatal("started even though its log was deleted")
+		}
+	}()
+	restart(t, kv)
+}
+
+func TestStep7CutOffLeaderStepsDown(t *testing.T) {
+	c := newCluster(t, 3)
+	l, _ := c.waitLeader(0, 1, 2)
+	c.setCut(l, true)
+	for start := time.Now(); ; time.Sleep(5 * time.Millisecond) {
+		if _, r, _, _ := c.state(l); r != leader {
+			break
+		}
+		if time.Since(start) > 3*time.Second {
+			t.Fatal("still leading 3 seconds after losing the majority")
+		}
+	}
+	start := time.Now()
+	got := send(t, c.server(l), 1, 1, OpPut, "x", "7")
+	if got.Err != ErrWrongLeader || time.Since(start) > requestTimeout/2 {
+		t.Fatalf("got %+v after %v, want a quick %q", got, time.Since(start), ErrWrongLeader)
+	}
+}
+
+// Like step 6, but every round one server also loses its disk.
+func TestStep7ChaosWithWipes(t *testing.T) { chaos(t, true) }

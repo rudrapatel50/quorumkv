@@ -76,9 +76,16 @@ type KVServer struct {
 	votedFor int // who got our vote this term, or nobody
 
 	role       role
-	leader     int       // who leads this term, or nobody if unknown
-	electionAt time.Time // start an election if nothing is heard by then
-	links      []link    // connections to the other servers
+	leader     int         // who leads this term, or nobody if unknown
+	electionAt time.Time   // start an election if nothing is heard by then
+	links      []link      // connections to the other servers
+	heardFrom  []time.Time // leader only: the last reply from each server
+
+	// Not zero means we started with an empty disk and may not vote yet.
+	// It is a random number that names this attempt to join.
+	joining uint64
+	started time.Time
+	joinFor []uint64 // leader only: the join we last added an entry for
 }
 
 // Entry is one request in the log, and the term of the leader that added it.
@@ -114,8 +121,15 @@ func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
 		entries: make([]Entry, 1),
 		next:    make([]int, len(peers)),
 		match:   make([]int, len(peers)),
+
+		heardFrom: make([]time.Time, len(peers)),
+		joinFor:   make([]uint64, len(peers)),
+		started:   time.Now(),
 	}
 	kv.changed = sync.NewCond(&kv.mu)
+	if err := kv.checkDisk(); err != nil {
+		panic(fmt.Sprintf("cannot use %s: %v", dataDir, err))
+	}
 	if err := kv.openLog(); err != nil {
 		panic(fmt.Sprintf("cannot load data from %s: %v", dataDir, err))
 	}
@@ -134,7 +148,144 @@ func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
 		kv.startElection() // nobody else to wait for
 	}
 	go kv.watchLeader()
+	if kv.joining != 0 {
+		go kv.startNewCluster()
+	}
 	return kv
+}
+
+/*
+Joining with an empty disk.
+
+A server whose disk was wiped has forgotten its votes and the entries it
+confirmed. If it voted right away, it could help elect a leader that is
+missing a committed write. So it copies the log but does not vote, and the
+leader does not count its copies, until one of these happens:
+
+ 1. The leader adds an entry with this server's join number, and commits it
+    with a majority of the OTHER servers. Only an up-to-date leader can do
+    that, so when we apply that entry, we have everything we ever confirmed.
+ 2. Every other server answers and none has any entries. Then nothing was
+    ever committed and this is a new cluster. This is why every server must
+    be up the first time a cluster starts, but never again after that.
+*/
+const (
+	opJoin = "Join"
+
+	// Long enough for any election that used our forgotten vote to finish.
+	joinWait = 2 * peerTimeout
+)
+
+var errNotReady = errors.New("server just started with an empty disk")
+
+type StatusArgs struct{}
+
+type StatusReply struct {
+	Term  int
+	Empty bool // it has no log entries
+}
+
+func (kv *KVServer) Status(args StatusArgs, reply *StatusReply) error {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	if kv.isDead() {
+		return errKilled
+	}
+	reply.Term = kv.term
+	reply.Empty = len(kv.entries) == 1
+	return nil
+}
+
+func (kv *KVServer) joiningPath() string {
+	return filepath.Join(kv.dataDir, "joining")
+}
+
+// checkDisk decides whether we have to join. The joining file is written
+// before anything else, so a crash halfway through cannot skip the rest.
+func (kv *KVServer) checkDisk() error {
+	hasLog, hasVote := fileExists(kv.logPath()), fileExists(kv.votePath())
+	if hasVote && !hasLog {
+		return errors.New("the log file is missing; to rejoin from scratch, empty the whole directory")
+	}
+	if len(kv.peers) == 1 {
+		return nil // nobody to join
+	}
+	if !hasLog && !hasVote {
+		if err := os.MkdirAll(kv.dataDir, 0o755); err != nil {
+			return err
+		}
+		if err := replaceFile(kv.joiningPath(), nil); err != nil {
+			return err
+		}
+	}
+	if fileExists(kv.joiningPath()) {
+		kv.joining = randomID()
+	}
+	return nil
+}
+
+// finishJoin makes us a full member. vote is who we count as having voted
+// for this term, since we may have voted before. The caller holds kv.mu.
+func (kv *KVServer) finishJoin(vote int) {
+	kv.votedFor = vote
+	kv.saveVote()
+	err := os.Remove(kv.joiningPath())
+	if err == nil {
+		err = syncDir(kv.dataDir)
+	}
+	if err != nil {
+		panic(fmt.Sprintf("cannot finish joining: %v", err))
+	}
+	kv.joining = 0
+	kv.resetElectionTimer()
+	kv.announce("joined the cluster")
+}
+
+// startNewCluster is the second way to join: ask everyone whether anything
+// was ever written. It gives up once the first way has worked.
+func (kv *KVServer) startNewCluster() {
+	for {
+		newest, allEmpty := 0, true
+		for i := range kv.peers {
+			if i == kv.me {
+				continue
+			}
+			var reply StatusReply
+			if !kv.callPeer(i, "KVServer.Status", StatusArgs{}, &reply) || !reply.Empty {
+				allEmpty = false
+				break
+			}
+			newest = max(newest, reply.Term)
+		}
+
+		kv.mu.Lock()
+		if kv.isDead() || kv.joining == 0 {
+			kv.mu.Unlock()
+			return
+		}
+		if allEmpty && len(kv.entries) == 1 {
+			// We may have voted in the newest term, so only vote after it.
+			kv.term = max(kv.term, newest)
+			kv.finishJoin(kv.me)
+			kv.mu.Unlock()
+			return
+		}
+		kv.mu.Unlock()
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func randomID() uint64 {
+	var id [8]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		panic(err)
+	}
+	return binary.BigEndian.Uint64(id[:]) | 1 // never zero
 }
 
 /*
@@ -181,7 +332,8 @@ type AppendEntriesArgs struct {
 type AppendEntriesReply struct {
 	Term      int
 	Success   bool
-	RetryFrom int // when Success is false: resend starting here
+	RetryFrom int    // when Success is false: resend starting here
+	Joining   uint64 // not zero: this copy does not count, see KVServer.joining
 }
 
 func majority(n int) int {
@@ -195,6 +347,7 @@ func (kv *KVServer) resetElectionTimer() {
 }
 
 // watchLeader starts an election whenever the leader has been quiet too long.
+// If we are the leader, it checks that we can still reach a majority.
 func (kv *KVServer) watchLeader() {
 	for {
 		time.Sleep(10 * time.Millisecond)
@@ -203,12 +356,31 @@ func (kv *KVServer) watchLeader() {
 			kv.mu.Unlock()
 			return
 		}
-		if kv.role != leader && time.Now().After(kv.electionAt) {
+		if kv.role == leader && !kv.reachesMajority() {
+			// We cannot commit anything, so let clerks look elsewhere.
+			kv.announce("lost touch with the majority")
+			kv.role = follower
+			kv.leader = nobody
+			kv.resetElectionTimer()
+		}
+		if kv.role != leader && kv.joining == 0 && time.Now().After(kv.electionAt) {
 			kv.startElection()
 		}
 		kv.changed.Broadcast() // so that waiters notice when time runs out
 		kv.mu.Unlock()
 	}
+}
+
+// reachesMajority reports whether enough servers answered recently. The
+// caller holds kv.mu.
+func (kv *KVServer) reachesMajority() bool {
+	n := 1 // ourselves
+	for i := range kv.peers {
+		if i != kv.me && time.Since(kv.heardFrom[i]) < 2*electionTimeout {
+			n++
+		}
+	}
+	return n >= majority(len(kv.peers))
 }
 
 // startElection votes for itself and asks everyone else. The caller holds kv.mu.
@@ -261,19 +433,27 @@ func (kv *KVServer) becomeLeader() {
 	kv.leader = kv.me
 	kv.announce("I am the leader")
 
-	// Entries from older terms only commit once one of ours follows them.
-	// Add an empty one now, so they do not wait for the next request.
-	kv.saveEntries(len(kv.entries), []Entry{{Term: kv.term}})
-	lastIndex, _ := kv.lastEntry()
 	for i := range kv.peers {
-		kv.next[i] = lastIndex // a guess; followers correct it
+		kv.next[i] = len(kv.entries) // a guess; followers correct it
 		kv.match[i] = 0
+		kv.heardFrom[i] = time.Now()
+		kv.joinFor[i] = 0
 		if i != kv.me {
 			go kv.replicate(i, kv.term)
 		}
 	}
-	kv.match[kv.me] = lastIndex
+	// Entries from older terms only commit once one of ours follows them.
+	// Add an empty one now, so they do not wait for the next request.
+	kv.addEntry(ClientArgs{})
+}
+
+// addEntry puts a new entry in our own log. The caller holds kv.mu and is
+// the leader.
+func (kv *KVServer) addEntry(args ClientArgs) {
+	kv.saveEntries(len(kv.entries), []Entry{{Term: kv.term, Args: args}})
+	kv.match[kv.me] = len(kv.entries) - 1
 	kv.advanceCommit() // enough on its own in a cluster of one
+	kv.changed.Broadcast()
 }
 
 // stepDown joins a newer term as a follower, and records our vote in it (or
@@ -337,13 +517,25 @@ func (kv *KVServer) replicate(peer, term int) {
 		if failed || !kv.leads(term) {
 			continue
 		}
-		switch {
-		case reply.Term > term:
+		if reply.Term > term {
 			kv.stepDown(reply.Term, nobody)
+			return
+		}
+		kv.heardFrom[peer] = time.Now()
+		if reply.Joining != 0 {
+			kv.match[peer] = 0 // it may have lost what it confirmed before
+			if kv.joinFor[peer] != reply.Joining {
+				kv.joinFor[peer] = reply.Joining
+				kv.addEntry(ClientArgs{Op: opJoin, ClerkId: ClerkId(reply.Joining)})
+			}
+		}
+		switch {
 		case reply.Success:
-			kv.match[peer] = to - 1
 			kv.next[peer] = to
-			kv.advanceCommit()
+			if reply.Joining == 0 {
+				kv.match[peer] = to - 1
+				kv.advanceCommit()
+			}
 		default:
 			// its log differs from ours, so go back and try from earlier
 			kv.next[peer] = max(1, min(reply.RetryFrom, from-1))
@@ -388,6 +580,10 @@ func (kv *KVServer) RequestVote(args RequestVoteArgs, reply *RequestVoteReply) e
 	if kv.isDead() {
 		return errKilled
 	}
+	if kv.joining != 0 {
+		reply.Term = kv.term // we may have voted before and forgotten it
+		return nil
+	}
 	if args.Term < kv.term {
 		reply.Term = kv.term // an old election
 		return nil
@@ -425,6 +621,10 @@ func (kv *KVServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesRe
 	if kv.isDead() {
 		return errKilled
 	}
+	if kv.joining != 0 && time.Since(kv.started) < joinWait {
+		return errNotReady
+	}
+	reply.Joining = kv.joining
 	if args.Term > kv.term {
 		kv.stepDown(args.Term, nobody)
 	}
@@ -464,7 +664,12 @@ func (kv *KVServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesRe
 
 	// this message only proves that we match the leader up to its last entry
 	kv.commitTo(min(args.Commit, args.PrevIndex+len(args.Entries)))
+	reply.Joining = kv.joining // that may have completed our join
 	return nil
+}
+
+func (kv *KVServer) logPath() string {
+	return filepath.Join(kv.dataDir, "kv.log")
 }
 
 func (kv *KVServer) votePath() string {
@@ -630,7 +835,7 @@ func (kv *KVServer) openLog() error {
 	if err := os.MkdirAll(kv.dataDir, 0o755); err != nil {
 		return err
 	}
-	file, err := os.OpenFile(filepath.Join(kv.dataDir, "kv.log"), os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o644)
+	file, err := os.OpenFile(kv.logPath(), os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o644)
 	if err != nil {
 		return err
 	}
@@ -743,11 +948,8 @@ func (kv *KVServer) ClientRequest(args ClientArgs, reply *ClientReply) error {
 		// Add it to our log, then wait for a majority. Gets go through the
 		// log too: a leader that was replaced without knowing it can never
 		// commit, so it can never answer with old data.
-		kv.saveEntries(len(kv.entries), []Entry{{Term: term, Args: args}})
 		saved = true
-		kv.match[kv.me] = len(kv.entries) - 1
-		kv.advanceCommit() // enough on its own in a cluster of one
-		kv.changed.Broadcast()
+		kv.addEntry(args)
 	}
 }
 
@@ -756,6 +958,12 @@ func (kv *KVServer) ClientRequest(args ClientArgs, reply *ClientReply) error {
 func (kv *KVServer) apply(args ClientArgs) {
 	if args.Op == "" {
 		return // a new leader's empty entry
+	}
+	if args.Op == opJoin {
+		if kv.joining != 0 && kv.joining == uint64(args.ClerkId) {
+			kv.finishJoin(kv.leader)
+		}
+		return
 	}
 	// a retry can put the same request in the log twice
 	if last, ok := kv.dedup[args.ClerkId]; ok && args.Seq <= last.Seq {
@@ -832,13 +1040,9 @@ value from crypto/rand is the usual answer. A per process counter
 alone is not enough; see the P2 Piazza thread.
 */
 func MakeClerk(servers []string) *Clerk {
-	var id [8]byte
-	if _, err := rand.Read(id[:]); err != nil {
-		panic(err)
-	}
 	return &Clerk{
 		servers: servers,
-		id:      ClerkId(binary.BigEndian.Uint64(id[:])),
+		id:      ClerkId(randomID()),
 		conns:   make([]*rpc.Client, len(servers)),
 	}
 }

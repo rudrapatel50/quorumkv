@@ -18,10 +18,12 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/gob"
+	"errors"
 	"flag"
 	"fmt"
 	"hash/crc32"
 	"io"
+	mrand "math/rand/v2"
 	"net"
 	"net/rpc"
 	"os"
@@ -61,7 +63,26 @@ type KVServer struct {
 	data  map[string]string
 	dedup map[ClerkId]lastRequest
 	log   *os.File // every write we have accepted, oldest first
+
+	// saved to disk before anyone hears about a change
+	term     int // the newest election round we know of
+	votedFor int // who got our vote this term, or nobody
+
+	role       role
+	leader     int       // who leads this term, or nobody if unknown
+	electionAt time.Time // start an election if nothing is heard by then
+	links      []link    // connections to the other servers
 }
+
+type role int
+
+const (
+	follower role = iota
+	candidate
+	leader
+)
+
+const nobody = -1
 
 /*
 MakeKVServer constructs this server. It must restore from dataDir if
@@ -75,11 +96,327 @@ func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
 		dataDir: dataDir,
 		data:    map[string]string{},
 		dedup:   map[ClerkId]lastRequest{},
+		leader:  nobody,
+		links:   make([]link, len(peers)),
 	}
 	if err := kv.openLog(); err != nil {
 		panic(fmt.Sprintf("cannot load data from %s: %v", dataDir, err))
 	}
+	if err := kv.loadVote(); err != nil {
+		panic(fmt.Sprintf("cannot load vote from %s: %v", dataDir, err))
+	}
+
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	kv.resetElectionTimer()
+	if len(peers) == 1 {
+		kv.startElection() // nobody else to wait for
+	}
+	go kv.watchLeader()
 	return kv
+}
+
+/*
+Elections, from the Raft paper (Ongaro and Ousterhout, 2014).
+
+Time is split into numbered terms. A server that stops hearing from a
+leader starts a new term and asks everyone for a vote. A majority wins.
+Each server votes once per term, and any two majorities share a server,
+so a term can never have two leaders.
+*/
+const (
+	heartbeatEvery  = 100 * time.Millisecond
+	electionTimeout = 300 * time.Millisecond // the shortest wait; the longest is double
+	peerTimeout     = 150 * time.Millisecond
+)
+
+var errKilled = errors.New("server was killed")
+
+type RequestVoteArgs struct {
+	Term      int
+	Candidate int
+}
+
+type RequestVoteReply struct {
+	Term    int
+	Granted bool
+}
+
+// AppendEntries will carry log entries later. For now it is only a heartbeat.
+type AppendEntriesArgs struct {
+	Term   int
+	Leader int
+}
+
+type AppendEntriesReply struct {
+	Term int
+}
+
+func majority(n int) int {
+	return n/2 + 1
+}
+
+// The wait is random so that servers rarely start elections together and
+// split the votes. The caller holds kv.mu.
+func (kv *KVServer) resetElectionTimer() {
+	kv.electionAt = time.Now().Add(electionTimeout + mrand.N(electionTimeout))
+}
+
+// watchLeader starts an election whenever the leader has been quiet too long.
+func (kv *KVServer) watchLeader() {
+	for {
+		time.Sleep(10 * time.Millisecond)
+		kv.mu.Lock()
+		if kv.isDead() {
+			kv.mu.Unlock()
+			return
+		}
+		if kv.role != leader && time.Now().After(kv.electionAt) {
+			kv.startElection()
+		}
+		kv.mu.Unlock()
+	}
+}
+
+// startElection votes for itself and asks everyone else. The caller holds kv.mu.
+func (kv *KVServer) startElection() {
+	kv.term++
+	kv.role = candidate
+	kv.leader = nobody
+	kv.votedFor = kv.me
+	kv.saveVote()
+	kv.resetElectionTimer()
+
+	args := RequestVoteArgs{Term: kv.term, Candidate: kv.me}
+	votes := 1
+	if votes >= majority(len(kv.peers)) {
+		kv.becomeLeader()
+	}
+	for i := range kv.peers {
+		if i == kv.me {
+			continue
+		}
+		go func() {
+			var reply RequestVoteReply
+			if !kv.callPeer(i, "KVServer.RequestVote", args, &reply) {
+				return
+			}
+			kv.mu.Lock()
+			defer kv.mu.Unlock()
+			if kv.isDead() {
+				return
+			}
+			if reply.Term > kv.term {
+				kv.stepDown(reply.Term)
+			}
+			// the answer may be late, so check that this election is still on
+			if !reply.Granted || kv.role != candidate || kv.term != args.Term {
+				return
+			}
+			votes++
+			if votes >= majority(len(kv.peers)) {
+				kv.becomeLeader()
+			}
+		}()
+	}
+}
+
+// The caller holds kv.mu.
+func (kv *KVServer) becomeLeader() {
+	kv.role = leader
+	kv.leader = kv.me
+	kv.announce("I am the leader")
+	for i := range kv.peers {
+		if i != kv.me {
+			go kv.sendHeartbeats(i, kv.term)
+		}
+	}
+}
+
+// stepDown joins a newer term as a follower. The caller holds kv.mu.
+func (kv *KVServer) stepDown(term int) {
+	if kv.role == leader {
+		kv.announce("no longer the leader")
+	}
+	kv.term = term
+	kv.votedFor = nobody
+	kv.role = follower
+	kv.leader = nobody
+	kv.saveVote()
+}
+
+// sendHeartbeats tells one server we are alive for as long as we lead this term.
+func (kv *KVServer) sendHeartbeats(peer, term int) {
+	for {
+		kv.mu.Lock()
+		leading := !kv.isDead() && kv.role == leader && kv.term == term
+		kv.mu.Unlock()
+		if !leading {
+			return
+		}
+
+		var reply AppendEntriesReply
+		args := AppendEntriesArgs{Term: term, Leader: kv.me}
+		if kv.callPeer(peer, "KVServer.AppendEntries", args, &reply) {
+			kv.mu.Lock()
+			if !kv.isDead() && reply.Term > kv.term {
+				kv.stepDown(reply.Term)
+			}
+			kv.mu.Unlock()
+		}
+		time.Sleep(heartbeatEvery)
+	}
+}
+
+// RequestVote is called by a candidate that wants our vote.
+func (kv *KVServer) RequestVote(args RequestVoteArgs, reply *RequestVoteReply) error {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	if kv.isDead() {
+		return errKilled
+	}
+	if args.Term > kv.term {
+		kv.stepDown(args.Term)
+	}
+	reply.Term = kv.term
+	if args.Term < kv.term {
+		return nil // an old election
+	}
+	if kv.votedFor != nobody && kv.votedFor != args.Candidate {
+		return nil // our vote this term is taken
+	}
+	kv.votedFor = args.Candidate
+	kv.saveVote()
+	kv.resetElectionTimer()
+	reply.Granted = true
+	return nil
+}
+
+// AppendEntries is called by the leader to show it is still alive.
+func (kv *KVServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesReply) error {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	if kv.isDead() {
+		return errKilled
+	}
+	if args.Term > kv.term {
+		kv.stepDown(args.Term)
+	}
+	reply.Term = kv.term
+	if args.Term < kv.term {
+		return nil // an old leader; our term in the reply makes it step down
+	}
+	kv.role = follower // a candidate that lost gives up here
+	kv.leader = args.Leader
+	kv.resetElectionTimer()
+	return nil
+}
+
+func (kv *KVServer) votePath() string {
+	return filepath.Join(kv.dataDir, "vote")
+}
+
+// saveVote stores the term and vote. If a restart forgot them, a server
+// could vote twice in one term and elect two leaders. The caller holds kv.mu.
+func (kv *KVServer) saveVote() {
+	text := fmt.Sprintf("%d %d\n", kv.term, kv.votedFor)
+	if err := replaceFile(kv.votePath(), []byte(text)); err != nil {
+		panic(fmt.Sprintf("cannot save vote: %v", err))
+	}
+}
+
+func (kv *KVServer) loadVote() error {
+	kv.votedFor = nobody
+	text, err := os.ReadFile(kv.votePath())
+	if os.IsNotExist(err) {
+		return nil // a new server
+	}
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Sscan(string(text), &kv.term, &kv.votedFor)
+	return err
+}
+
+// replaceFile swaps in new contents. A crash leaves the old file or the
+// new one, never a mix, because the rename happens all at once.
+func replaceFile(path string, data []byte) error {
+	tmp := path + ".tmp"
+	file, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(data)
+	if err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err == nil {
+		err = syncDir(filepath.Dir(path))
+	}
+	return err
+}
+
+// link is a connection to one other server, opened when first needed.
+type link struct {
+	mu     sync.Mutex
+	client *rpc.Client
+}
+
+// callPeer makes one call to another server and reports whether it worked.
+// Never hold kv.mu here: a slow server would freeze this one too.
+func (kv *KVServer) callPeer(peer int, method string, args, reply any) bool {
+	l := &kv.links[peer]
+	l.mu.Lock()
+	if kv.isDead() {
+		l.mu.Unlock()
+		return false
+	}
+	if l.client == nil {
+		conn, err := net.DialTimeout("tcp", kv.peers[peer], peerTimeout)
+		if err != nil {
+			l.mu.Unlock()
+			return false
+		}
+		l.client = rpc.NewClient(conn)
+	}
+	client := l.client
+	l.mu.Unlock()
+
+	call := client.Go(method, args, reply, nil)
+	select {
+	case <-call.Done:
+		if call.Error == nil {
+			return true
+		}
+	case <-time.After(peerTimeout):
+	}
+	l.close(client)
+	return false
+}
+
+// close drops client, unless a newer connection already replaced it.
+func (l *link) close(client *rpc.Client) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.client != nil && l.client == client {
+		l.client.Close()
+		l.client = nil
+	}
+}
+
+// showEvents is on when running as a real server, so you can watch elections.
+var showEvents bool
+
+func (kv *KVServer) announce(event string) {
+	if showEvents {
+		fmt.Printf("%s server %d, term %d: %s\n", time.Now().Format("15:04:05.000"), kv.me, kv.term, event)
+	}
 }
 
 /*
@@ -204,6 +541,13 @@ func (kv *KVServer) ClientRequest(args ClientArgs, reply *ClientReply) error {
 		reply.Err = ErrShutdown
 		return nil
 	}
+	if kv.role != leader {
+		reply.Err = ErrWrongLeader
+		if kv.leader != nobody {
+			reply.LeaderHint = kv.peers[kv.leader]
+		}
+		return nil
+	}
 
 	// a repeat gets the saved reply and changes nothing
 	last, ok := kv.dedup[args.ClerkId]
@@ -254,6 +598,14 @@ func (kv *KVServer) Kill() {
 	kv.mu.Lock()
 	defer kv.mu.Unlock()
 	kv.log.Close()
+	for i := range kv.links {
+		l := &kv.links[i]
+		l.mu.Lock()
+		if l.client != nil {
+			l.client.Close()
+		}
+		l.mu.Unlock()
+	}
 }
 
 func (kv *KVServer) isDead() bool {
@@ -395,6 +747,7 @@ func main() {
 		if *addr == "" || *me < 0 || *peersCSV == "" || *dataDir == "" {
 			die("kvserver mode needs -addr -me -peers -data")
 		}
+		showEvents = true
 		kv := MakeKVServer(splitCSV(*peersCSV), *me, *dataDir)
 		rpc.Register(kv)
 		serveForever(*addr)

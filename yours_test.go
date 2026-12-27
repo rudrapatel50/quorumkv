@@ -10,6 +10,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/rpc"
 	"os"
@@ -528,4 +529,401 @@ func TestStep4KillNine(t *testing.T) {
 	}
 	checkAppends(t, MakeClerk([]string{addr}), "x", int(total.Load()))
 	t.Logf("%d confirmed appends survived 6 kills", total.Load())
+}
+
+/*
+Step 5: elections. Several servers agree on one leader, and replace it
+when it goes quiet.
+*/
+
+// cluster is a group of servers whose links the test can cut. Every server
+// reaches every other one through its own gate, which can be closed.
+type cluster struct {
+	t    *testing.T
+	mu   sync.Mutex
+	kvs  []*KVServer
+	cut  []bool     // servers cut off from all the others
+	addr [][]string // addr[i][j] is where server i finds server j
+}
+
+type gate struct {
+	c        *cluster
+	from, to int
+}
+
+func (g *gate) server() (*KVServer, error) {
+	g.c.mu.Lock()
+	defer g.c.mu.Unlock()
+	if g.from != g.to && (g.c.cut[g.from] || g.c.cut[g.to]) {
+		return nil, errors.New("link is cut")
+	}
+	return g.c.kvs[g.to], nil
+}
+
+func (g *gate) RequestVote(args RequestVoteArgs, reply *RequestVoteReply) error {
+	kv, err := g.server()
+	if err != nil {
+		return err
+	}
+	return kv.RequestVote(args, reply)
+}
+
+func (g *gate) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesReply) error {
+	kv, err := g.server()
+	if err != nil {
+		return err
+	}
+	return kv.AppendEntries(args, reply)
+}
+
+func (g *gate) ClientRequest(args ClientArgs, reply *ClientReply) error {
+	kv, err := g.server()
+	if err != nil {
+		return err
+	}
+	return kv.ClientRequest(args, reply)
+}
+
+func newCluster(t *testing.T, n int) *cluster {
+	t.Helper()
+	c := &cluster{t: t, kvs: make([]*KVServer, n), cut: make([]bool, n)}
+	c.mu.Lock() // the gates wait until every server exists
+	defer c.mu.Unlock()
+	for i := range n {
+		c.addr = append(c.addr, make([]string, n))
+		for j := range n {
+			c.addr[i][j] = serve(t, &gate{c, i, j})
+		}
+	}
+	for i := range n {
+		c.kvs[i] = MakeKVServer(c.addr[i], i, t.TempDir())
+	}
+	t.Cleanup(func() {
+		for i := range n {
+			c.server(i).Kill()
+		}
+	})
+	return c
+}
+
+func (c *cluster) server(i int) *KVServer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.kvs[i]
+}
+
+func (c *cluster) setCut(i int, cut bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cut[i] = cut
+}
+
+func (c *cluster) restart(i int) {
+	old := c.server(i)
+	old.Kill()
+	next := MakeKVServer(old.peers, old.me, old.dataDir)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.kvs[i] = next
+}
+
+// clerkAddrs lists each server by the gate that is never cut.
+func (c *cluster) clerkAddrs() []string {
+	var addrs []string
+	for i := range c.addr {
+		addrs = append(addrs, c.addr[i][i])
+	}
+	return addrs
+}
+
+func (c *cluster) state(i int) (term int, r role, leaderId int, alive bool) {
+	kv := c.server(i)
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	return kv.term, kv.role, kv.leader, !kv.isDead()
+}
+
+// waitLeader waits until all the listed servers agree on one of them as leader.
+func (c *cluster) waitLeader(servers ...int) (leaderId, term int) {
+	c.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		firstTerm, _, l, _ := c.state(servers[0])
+		agreed := slices.Contains(servers, l)
+		for _, i := range servers {
+			term, r, seen, alive := c.state(i)
+			if !alive || term != firstTerm || seen != l || (r == leader) != (i == l) {
+				agreed = false
+			}
+		}
+		if agreed {
+			return l, firstTerm
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	c.t.Fatalf("servers %v did not agree on a leader within 10 seconds", servers)
+	return 0, 0
+}
+
+// others lists every server except the given ones.
+func (c *cluster) others(except ...int) []int {
+	var rest []int
+	for i := range c.addr {
+		if !slices.Contains(except, i) {
+			rest = append(rest, i)
+		}
+	}
+	return rest
+}
+
+// A healthy cluster picks a leader, and heartbeats keep it in place.
+func TestStep5LeaderIsStable(t *testing.T) {
+	for _, n := range []int{3, 5} {
+		c := newCluster(t, n)
+		l, term := c.waitLeader(c.others()...)
+		time.Sleep(1500 * time.Millisecond) // several election timeouts
+		if l2, term2 := c.waitLeader(c.others()...); l2 != l || term2 != term {
+			t.Fatalf("%d servers: leader changed from %d (term %d) to %d (term %d) with nothing wrong",
+				n, l, term, l2, term2)
+		}
+	}
+}
+
+func TestStep5LeaderCrashes(t *testing.T) {
+	c := newCluster(t, 3)
+	old, term := c.waitLeader(0, 1, 2)
+	c.server(old).Kill()
+	_, newTerm := c.waitLeader(c.others(old)...)
+	if newTerm <= term {
+		t.Fatalf("the new leader has term %d, want more than %d", newTerm, term)
+	}
+	c.restart(old)
+	c.waitLeader(0, 1, 2)
+}
+
+// One server out of three must never elect itself.
+func TestStep5NoMajority(t *testing.T) {
+	c := newCluster(t, 3)
+	l, _ := c.waitLeader(0, 1, 2)
+	rest := c.others(l)
+	c.server(l).Kill()
+	c.server(rest[0]).Kill()
+	for range 150 {
+		if _, r, _, _ := c.state(rest[1]); r == leader {
+			t.Fatal("a server became leader without a majority")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	c.restart(rest[0])
+	c.waitLeader(rest...)
+}
+
+// A leader that is cut off still thinks it leads. It must give up once it
+// hears about the newer term.
+func TestStep5LeaderCutOff(t *testing.T) {
+	c := newCluster(t, 3)
+	old, term := c.waitLeader(0, 1, 2)
+	c.setCut(old, true)
+	c.waitLeader(c.others(old)...)
+	c.setCut(old, false)
+	if _, newTerm := c.waitLeader(0, 1, 2); newTerm <= term {
+		t.Fatalf("after healing the term is %d, want more than %d", newTerm, term)
+	}
+}
+
+func askVote(t *testing.T, kv *KVServer, term, candidate int) bool {
+	t.Helper()
+	var reply RequestVoteReply
+	if err := kv.RequestVote(RequestVoteArgs{Term: term, Candidate: candidate}, &reply); err != nil {
+		t.Fatal(err)
+	}
+	return reply.Granted
+}
+
+func TestStep5OneVotePerTerm(t *testing.T) {
+	kv := newCluster(t, 3).server(0)
+	if !askVote(t, kv, 100, 1) {
+		t.Fatal("refused the first candidate of a new term")
+	}
+	if askVote(t, kv, 100, 2) {
+		t.Fatal("voted for two candidates in one term")
+	}
+	if askVote(t, kv, 99, 1) || askVote(t, kv, 99, 2) {
+		t.Fatal("voted in a term that is already over")
+	}
+	kv = restart(t, kv)
+	if askVote(t, kv, 100, 2) {
+		t.Fatal("forgot its vote after a restart and voted again")
+	}
+}
+
+func TestStep5OnlyLeaderAnswers(t *testing.T) {
+	c := newCluster(t, 3)
+	l, _ := c.waitLeader(0, 1, 2)
+	f := c.others(l)[0]
+	want := ClientReply{Err: ErrWrongLeader, LeaderHint: c.addr[f][l]}
+	if got := send(t, c.server(f), 1, 1, OpGet, "x", ""); got != want {
+		t.Fatalf("a follower replied %+v, want %+v", got, want)
+	}
+	ck := MakeClerk(c.clerkAddrs()) // must find the leader by itself
+	ck.Put("x", "7")
+	if got := ck.Get("x"); got != "7" {
+		t.Fatalf("Get = %q, want %q", got, "7")
+	}
+}
+
+// Every round takes out the leader and one more server, by crashing them or
+// cutting them off. The other three must elect a new leader, and no term may
+// ever have two.
+func TestStep5Chaos(t *testing.T) {
+	const n, rounds = 5, 6
+	c := newCluster(t, n)
+
+	leaders := map[int]int{} // term -> the leader we saw
+	clash := ""
+	done, stopped := make(chan bool), make(chan bool)
+	go func() {
+		defer close(stopped)
+		for {
+			for i := range n {
+				term, r, _, alive := c.state(i)
+				if !alive || r != leader {
+					continue
+				}
+				if other, ok := leaders[term]; ok && other != i {
+					clash = fmt.Sprintf("servers %d and %d both led term %d", other, i, term)
+				}
+				leaders[term] = i
+			}
+			select {
+			case <-done:
+				return
+			case <-time.After(2 * time.Millisecond):
+			}
+		}
+	}()
+
+	for range rounds {
+		first, _ := c.waitLeader(c.others()...)
+		rest := c.others(first)
+		second := rest[rand.IntN(len(rest))]
+		for _, i := range []int{first, second} {
+			if rand.IntN(2) == 0 {
+				c.server(i).Kill()
+			} else {
+				c.setCut(i, true)
+			}
+		}
+		c.waitLeader(c.others(first, second)...)
+		for _, i := range []int{first, second} {
+			c.setCut(i, false)
+			if c.server(i).isDead() {
+				c.restart(i)
+			}
+		}
+	}
+	c.waitLeader(c.others()...)
+
+	close(done)
+	<-stopped
+	if clash != "" {
+		t.Fatal(clash)
+	}
+	if len(leaders) <= rounds {
+		t.Fatalf("saw only %d leaders in %d rounds, so this tested too little", len(leaders), rounds)
+	}
+	t.Logf("%d terms had a leader, none had two", len(leaders))
+}
+
+// An old leader's late heartbeat must not be obeyed, and the reply must tell
+// it about the newer term.
+func TestStep5OldHeartbeat(t *testing.T) {
+	kv := newCluster(t, 3).server(0)
+	var reply AppendEntriesReply
+	kv.AppendEntries(AppendEntriesArgs{Term: 100, Leader: 1}, &reply)
+	kv.AppendEntries(AppendEntriesArgs{Term: 99, Leader: 2}, &reply)
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	if kv.leader == 2 {
+		t.Fatal("followed a leader from an old term")
+	}
+	if reply.Term < 100 {
+		t.Fatalf("replied with term %d, want at least 100", reply.Term)
+	}
+}
+
+// fakePeer stands in for another server, so a test can choose its answers.
+type fakePeer struct {
+	vote      func(RequestVoteArgs) RequestVoteReply
+	heartbeat func(AppendEntriesArgs) AppendEntriesReply
+}
+
+func (f *fakePeer) RequestVote(args RequestVoteArgs, reply *RequestVoteReply) error {
+	*reply = f.vote(args)
+	return nil
+}
+
+func (f *fakePeer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesReply) error {
+	*reply = f.heartbeat(args)
+	return nil
+}
+
+// Votes from an old election must not make a server leader of a newer term.
+func TestStep5LateVotes(t *testing.T) {
+	servers := make(chan *KVServer, 1)
+	asked := make(chan bool, 100)
+	fake := &fakePeer{}
+	fake.heartbeat = func(args AppendEntriesArgs) AppendEntriesReply {
+		return AppendEntriesReply{Term: args.Term}
+	}
+	fake.vote = func(args RequestVoteArgs) RequestVoteReply {
+		// before this vote arrives, the server hears of a much newer term
+		kv := <-servers
+		servers <- kv
+		var reply AppendEntriesReply
+		kv.AppendEntries(AppendEntriesArgs{Term: args.Term + 10, Leader: 1}, &reply)
+		asked <- true
+		return RequestVoteReply{Term: args.Term, Granted: true}
+	}
+	addr := serve(t, fake)
+	kv := MakeKVServer([]string{"unused", addr, addr}, 0, t.TempDir())
+	t.Cleanup(kv.Kill)
+	servers <- kv
+	<-asked
+	for range 20 {
+		kv.mu.Lock()
+		r := kv.role
+		kv.mu.Unlock()
+		if r == leader {
+			t.Fatal("became leader using votes from an older election")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A leader must step down as soon as any reply mentions a newer term.
+func TestStep5LeaderStepsDown(t *testing.T) {
+	var newer atomic.Int64
+	fake := &fakePeer{
+		vote: func(args RequestVoteArgs) RequestVoteReply {
+			return RequestVoteReply{Term: args.Term, Granted: newer.Load() == 0}
+		},
+		heartbeat: func(args AppendEntriesArgs) AppendEntriesReply {
+			newer.CompareAndSwap(0, int64(args.Term+10))
+			return AppendEntriesReply{Term: int(newer.Load())}
+		},
+	}
+	addr := serve(t, fake)
+	kv := MakeKVServer([]string{"unused", addr, addr}, 0, t.TempDir())
+	t.Cleanup(kv.Kill)
+	for range 400 {
+		kv.mu.Lock()
+		term, r := kv.term, kv.role
+		kv.mu.Unlock()
+		if n := newer.Load(); n > 0 && term >= int(n) && r != leader {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("the leader ignored a newer term")
 }

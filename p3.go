@@ -42,6 +42,7 @@ type KVServer struct {
 
 	/* Add your state here: the map, the dedup table, your log or
 	   any other ordering structure, timers, goroutines. */
+	data map[string]string
 }
 
 /*
@@ -50,8 +51,12 @@ there is saved state. Return promptly; put long running work in
 goroutines spawned here.
 */
 func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
-	_, _, _ = peers, me, dataDir
-	panic("not implemented yet")
+	return &KVServer{
+		peers:   peers,
+		me:      me,
+		dataDir: dataDir,
+		data:    map[string]string{},
+	}
 }
 
 /*
@@ -62,7 +67,23 @@ are required: a retried request with the same key returns the same
 reply as the first time.
 */
 func (kv *KVServer) ClientRequest(args ClientArgs, reply *ClientReply) error {
-	panic("not implemented yet")
+	switch args.Op {
+	case OpGet:
+		value, ok := kv.data[args.Key]
+		if !ok {
+			reply.Err = ErrNoKey
+			return nil
+		}
+		reply.Value = value
+	case OpPut:
+		kv.data[args.Key] = args.Value
+	case OpAppend:
+		old := kv.data[args.Key]
+		kv.data[args.Key] = old + args.Value
+		reply.Value = old
+	}
+	reply.Err = OK
+	return nil
 }
 
 /*

@@ -1,3 +1,3 @@
-module cs417/p3
+module github.com/rudrapatel50/quorumkv
 
 go 1.22

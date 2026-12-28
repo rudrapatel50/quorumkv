@@ -1,14 +1,9 @@
 /*
-p3.go
+server.go
 
-This is the only file you edit (plus yours_test.go for your own
-tests). Add any helper types, fields, server to server RPC structs,
-or package level variables you need. Do not change the signatures of
-exported functions.
-
-The skeleton below fixes only the client facing API and the
-lifecycle (MakeKVServer, MakeClerk, Kill). The replication protocol
-is your design.
+A replicated key-value store built on Raft. This file has the server
+(elections, replication, storage, snapshots), the client (Clerk), and
+the command line program that runs either one.
 */
 
 package main
@@ -43,15 +38,12 @@ type lastRequest struct {
 }
 
 /*
-KVServer is one server in the cluster. peers is the full list of
-server RPC addresses including this one, and me is this server's
-index into peers. dataDir is a directory on local disk you own; use
-it for any persistent state your design needs (log, hard state,
-snapshots, whatever).
+KVServer is one server in the cluster. peers lists the address of
+every server, including this one, and me is this server's index in it.
+Everything that must survive a crash is saved in dataDir.
 
-A crashed server is "restarted" by throwing this object away and
-constructing a new one with the same dataDir and the same peers
-list.
+To restart a crashed server, make a new KVServer with the same peers
+and dataDir.
 */
 type KVServer struct {
 	mu      sync.Mutex
@@ -60,8 +52,7 @@ type KVServer struct {
 	dataDir string
 	dead    int32
 
-	/* Add your state here: the map, the dedup table, your log or
-	   any other ordering structure, timers, goroutines. */
+	// What clients see, built by applying committed entries in order.
 	data  map[string]string
 	dedup map[ClerkId]lastRequest
 	log   *os.File // the file that entries are saved in
@@ -114,9 +105,9 @@ const (
 const nobody = -1
 
 /*
-MakeKVServer constructs this server. It must restore from dataDir if
-there is saved state. Return promptly; put long running work in
-goroutines spawned here.
+MakeKVServer starts a server, loading whatever an earlier run saved in
+dataDir. It returns right away; elections and replication run in the
+background.
 */
 func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
 	kv := &KVServer{
@@ -1200,11 +1191,13 @@ func syncDir(dir string) error {
 }
 
 /*
-ClientRequest handles Get, Put, and Append. Your implementation
-decides when to accept, when to reject with ErrWrongLeader, and how
-to produce the reply. At most once semantics keyed on (ClerkId, Seq)
-are required: a retried request with the same key returns the same
-reply as the first time.
+ClientRequest handles Get, Put, and Append. Only the leader accepts
+requests; the others reply ErrWrongLeader. The leader adds the request
+to the log and replies once a majority has saved it.
+
+Clerks retry when a reply gets lost, so a request may arrive more than
+once. It is only applied the first time, and every retry gets the same
+reply.
 */
 func (kv *KVServer) ClientRequest(args ClientArgs, reply *ClientReply) error {
 	kv.mu.Lock()
@@ -1284,9 +1277,8 @@ func (kv *KVServer) apply(args ClientArgs) {
 }
 
 /*
-Kill marks this server dead. Goroutines should notice via
-kv.isDead() and exit. RPC handlers should return ErrShutdown after
-Kill.
+Kill stops this server, as if it had crashed. Background work ends, and
+any request that still arrives gets an error.
 */
 func (kv *KVServer) Kill() {
 	atomic.StoreInt32(&kv.dead, 1)
@@ -1311,12 +1303,11 @@ func (kv *KVServer) isDead() bool {
 }
 
 /*
-Clerk is the client side helper. It hides which server is currently
-leader, retries on timeouts, and guarantees at most once via
-(ClerkId, Seq).
+Clerk is the client. It finds the leader, and retries until a request
+succeeds. Every retry carries the same (ClerkId, Seq), so the servers
+can tell it apart from a new request.
 
-Given the full server list, a sensible Clerk remembers the last
-known leader and tries it first before probing others.
+It remembers which server answered last and tries that one first.
 */
 type Clerk struct {
 	mu      sync.Mutex
@@ -1324,16 +1315,14 @@ type Clerk struct {
 	id      ClerkId
 	seq     uint64
 
-	/* Add your state here. */
 	current int           // index of the server to try first
 	conns   []*rpc.Client // one per server, nil when not connected
 }
 
 /*
-MakeClerk returns a new Clerk. ClerkId must be unique across all
-client processes that will ever share this cluster. A random 64 bit
-value from crypto/rand is the usual answer. A per process counter
-alone is not enough; see the P2 Piazza thread.
+MakeClerk returns a new Clerk with a random ClerkId. The id has to be
+unique across every client of the cluster, or two clerks could be
+mistaken for one and lose writes.
 */
 func MakeClerk(servers []string) *Clerk {
 	return &Clerk{
@@ -1393,18 +1382,14 @@ func (ck *Clerk) do(op, key, value string) string {
 	}
 }
 
-/*
-nextSeq returns a fresh per clerk sequence number. A retry reuses
-the Seq of the original.
-*/
+/* nextSeq returns the number for a new request. Retries reuse the old one. */
 func (ck *Clerk) nextSeq() Seq {
 	return Seq(atomic.AddUint64(&ck.seq, 1))
 }
 
 /*
-Get returns the current value for key, or "" if missing. Keeps
-retrying through timeouts and leader changes. Must be linearizable
-with respect to Puts and Appends.
+Get returns the value of key, or "" if there is none. It always sees
+every write that finished before it started.
 */
 func (ck *Clerk) Get(key string) string {
 	return ck.do(OpGet, key, "")
@@ -1416,10 +1401,8 @@ func (ck *Clerk) Put(key, value string) {
 }
 
 /*
-Append concatenates value to the current value for key and returns
-the prior value (the value before this append was applied). A
-retried Append must return the same prior value the first attempt
-returned.
+Append adds value to the end of the current value of key, and returns
+what the value was before.
 */
 func (ck *Clerk) Append(key, value string) string {
 	return ck.do(OpAppend, key, value)
@@ -1470,7 +1453,7 @@ func die(msg string) {
 	os.Exit(2)
 }
 
-/* net.Listen on tcp addr, loop over rpc.Accept. */
+/* serveForever accepts connections on addr and never returns. */
 func serveForever(addr string) {
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -1486,7 +1469,7 @@ func serveForever(addr string) {
 	}
 }
 
-/* Split a comma separated string, trim whitespace. */
+/* splitCSV splits a comma separated list and drops spaces and empty parts. */
 func splitCSV(s string) []string {
 	var parts []string
 	for _, part := range strings.Split(s, ",") {

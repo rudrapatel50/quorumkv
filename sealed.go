@@ -1,12 +1,8 @@
 /*
 sealed.go
 
-Client facing RPC wire types. Do not modify. We diff your copy
-against the reference before grading.
-
-Unlike P2 this file only fixes the client facing format. The
-server to server protocol is your design. Add any inter server
-RPC types in p3.go.
+The requests and replies that clerks and servers send each other. The
+messages between servers are in server.go.
 */
 
 package main
@@ -29,15 +25,15 @@ const (
 )
 
 /*
-ClerkId identifies a client process for its lifetime. Generated once
-at MakeClerk from crypto/rand and carried on every request. The pair
-(ClerkId, Seq) is the at most once key.
+ClerkId identifies one client. It is picked at random when the client
+starts and sent with every request.
 */
 type ClerkId uint64
 
 /*
-Seq is a monotonically increasing sequence number within one Clerk.
-A retry reuses the same (ClerkId, Seq).
+Seq numbers the requests of one Clerk, going up by one each time. A
+retry has the same (ClerkId, Seq) as the original, which is how servers
+recognize it.
 */
 type Seq uint64
 

@@ -1,5 +1,5 @@
 /*
-yours_test.go
+server_test.go
 
 Each test starts real servers on localhost, breaks something, and checks
 that no confirmed write is lost or applied twice.

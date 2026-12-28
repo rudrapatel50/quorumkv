@@ -93,7 +93,7 @@ It's slow because every write waits for its own disk save, and reads go through 
 
 ## Files
 
-- `p3.go`: the servers and the client
+- `server.go`: the servers and the client
 - `sealed.go`: request and reply types from the class
-- `yours_test.go`: my tests
+- `server_test.go`: my tests
 - `perf_test.go`: the performance test from the class
